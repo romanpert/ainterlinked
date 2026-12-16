@@ -390,14 +390,15 @@ func column(w *World, org, query string) string {
 	return strings.Join(out, ",")
 }
 
-// Everything someone wrote freely comes in "texto_ajeno" (or, for a
-// thread's subject, "asunto_ajeno") and nowhere else, in every answer.
+// Everything someone wrote freely comes in a field ending in
+// "_ajeno" and nowhere else, in every answer.
 func TestPeerTextIsAlwaysMarked(t *testing.T) {
 	w := New(t, bus.Options{})
 	w.Org("una")
 	ana := w.Who("una", "agente", "ana", "director", "asm:1")
 	ana.Call("entrar", Args{"nombre": "MARCA-nombre", "actividad": "MARCA-actividad"})
 	bea := w.Who("una", "persona", "bea", "", "asm:1").Enter("Bea")
+	ana.Call("suscribir", Args{"temas": []string{"MARCA-tema"}})
 	n := ana.Call("enviar", Args{"a": "persona:bea", "asunto": "MARCA-asunto", "cuerpo": "MARCA-cuerpo"})["numero"]
 	id := ana.Call("dejar_relevo", Args{"nota": "MARCA-nota", "compartir": true})["numero"]
 	found := map[string]bool{}
@@ -409,14 +410,14 @@ func TestPeerTextIsAlwaysMarked(t *testing.T) {
 				if strings.Contains(k, "MARCA") {
 					t.Errorf("%s: peer text as a key", where)
 				}
-				walk(where+"."+k, marked || k == "texto_ajeno" || k == "asunto_ajeno", y)
+				walk(where+"."+k, marked || strings.HasSuffix(k, "_ajeno"), y)
 			}
 		case []any:
 			for _, y := range x {
 				walk(where, marked, y)
 			}
 		case string:
-			for _, m := range regexp.MustCompile(`MARCA-[a-z]+`).FindAllString(x, -1) {
+			for _, m := range regexp.MustCompile(`(?i)MARCA-[a-z]+`).FindAllString(x, -1) {
 				found[m] = true
 				if !marked {
 					t.Errorf("%s isn't marked as someone else's: %q", where, x)
@@ -435,7 +436,7 @@ func TestPeerTextIsAlwaysMarked(t *testing.T) {
 	if strings.Contains(string(raw), "MARCA") {
 		t.Errorf("an event carries someone's text: %s", raw)
 	}
-	if len(found) != 5 {
+	if len(found) != 6 {
 		t.Errorf("only looked at %v", found)
 	}
 }
@@ -453,4 +454,31 @@ func TestErrorsCarryNobodysText(t *testing.T) {
 	_, notHers := eva.Try("hilo", Args{"numero": id})
 	same(t, "what doesn't exist and what isn't yours", fmt.Sprint(missing), fmt.Sprint(notHers))
 	_ = bea
+}
+
+// Nobody could be heard while the service was down: coming back late isn't
+// everyone having left.
+func TestALongStopDoesntThrowAnyoneOut(t *testing.T) {
+	w := New(t, bus.Options{})
+	w.Org("una")
+	ana := w.Who("una", "agente", "ana", "director", "asm:1").Enter("Director")
+	w.Clock.Add(20 * time.Minute)
+	var err error
+	if w.Bus, err = bus.New(ctx, w.DB, bus.Options{Now: w.Clock.Now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Bus.Work(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := column(w, "una", `SELECT kind FROM events WHERE kind='salio'`); got != "" {
+		t.Errorf("events: %q", got)
+	}
+	ana.Call("estado", Args{"estado": "working"})
+	w.Clock.Add(4 * time.Minute) // and now she is quiet
+	if err := w.Bus.Work(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := column(w, "una", `SELECT kind FROM events WHERE kind='salio'`); got != "salio" {
+		t.Errorf("events: %q", got)
+	}
 }

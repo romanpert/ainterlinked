@@ -25,15 +25,15 @@ type Config struct {
 	// the canary and two for administration, so a full service can still be
 	// watched and revoked.
 	MaxConns int
-	// Emitted is called after a transaction that wrote events, with its
-	// organization. It must not block.
-	Emitted func(org string)
+	// Emitted is called after a transaction that wrote events, with them.
+	// It must not block.
+	Emitted func(org string, events []core.Event)
 }
 
 // DB is the Postgres backend.
 type DB struct {
 	app, admin, watch *sql.DB
-	emitted           func(string)
+	emitted           func(string, []core.Event)
 }
 
 var _ core.Backend = (*DB)(nil)
@@ -45,7 +45,7 @@ func Open(c Config) (*DB, error) {
 	}
 	d := &DB{emitted: c.Emitted}
 	if d.emitted == nil {
-		d.emitted = func(string) {}
+		d.emitted = func(string, []core.Event) {}
 	}
 	for _, p := range []struct {
 		to  **sql.DB
@@ -146,8 +146,8 @@ func (d *DB) run(ctx context.Context, db *sql.DB, s core.Scope, o opts, fn func(
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	if t.emitted {
-		d.emitted(s.Org)
+	if len(t.events) > 0 {
+		d.emitted(s.Org, t.events)
 	}
 	return nil
 }
@@ -207,9 +207,9 @@ func nonNil(s []string) []string {
 // pgTx gives the shared rules their "?" placeholders and the numbers kept in
 // the organization's row.
 type pgTx struct {
-	ctx     context.Context
-	tx      *sql.Tx
-	emitted bool
+	ctx    context.Context
+	tx     *sql.Tx
+	events []core.Event
 }
 
 func (t *pgTx) Exec(query string, args ...any) (sql.Result, error) {
@@ -247,8 +247,12 @@ func (t *pgTx) Emit(e core.Event) (int64, error) {
 		return 0, err
 	}
 	_, err = t.Exec(`INSERT INTO events(id,ts,agent_id,kind,space,to_id,ref) VALUES(?,?,?,?,?,?,?)`, id, e.TS, e.AgentID, e.Kind, e.Space, e.To, e.Ref)
-	t.emitted = t.emitted || err == nil
-	return id, err
+	if err != nil {
+		return 0, err
+	}
+	e.ID = id
+	t.events = append(t.events, e)
+	return id, nil
 }
 
 // rebind turns "?" into "$1", "$2"… outside quotes.

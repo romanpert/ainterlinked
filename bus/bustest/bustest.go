@@ -11,10 +11,12 @@ import (
 	"encoding/json"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/romanpert/ainterlinked/bus"
+	"github.com/romanpert/ainterlinked/internal/core"
 	"github.com/romanpert/ainterlinked/store/postgres/pgtest"
 )
 
@@ -42,6 +44,7 @@ type World struct {
 	Clock *Clock
 	// Keys of the host: everyday and administration.
 	Everyday, Admin ed25519.PrivateKey
+	id              string
 	n               int
 	mu              sync.Mutex
 }
@@ -55,13 +58,20 @@ func Key(name string) ed25519.PrivateKey {
 // Public is the public half.
 func Public(k ed25519.PrivateKey) ed25519.PublicKey { return k.Public().(ed25519.PublicKey) }
 
+var signers atomic.Int64
+
+// Signer is only the host: it signs passes, for a bus that is elsewhere.
+func Signer(t testing.TB) *World {
+	return &World{T: t, Clock: &Clock{now: time.Now()}, Everyday: Key("diaria"), Admin: Key("administracion"), id: strconv.FormatInt(signers.Add(1), 10)}
+}
+
 // New starts a world with no organizations.
 func New(t testing.TB, o bus.Options) *World {
 	t.Helper()
-	w := &World{T: t, Clock: &Clock{now: time.Now()}, Everyday: Key("diaria"), Admin: Key("administracion")}
-	w.DB = pgtest.New(t, func(org string) {
+	w := Signer(t)
+	w.DB = pgtest.New(t, func(org string, events []core.Event) {
 		if w.Bus != nil {
-			w.Bus.Wake(org)
+			w.Bus.Announce(org, events)
 		}
 	})
 	o.Now = w.Clock.Now
@@ -93,7 +103,7 @@ func (w *World) jti() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.n++
-	return "jti-" + strconv.Itoa(w.n)
+	return "jti-" + w.id + "-" + strconv.Itoa(w.n)
 }
 
 // Everyone's claims, to be changed by a test.

@@ -151,7 +151,7 @@ func TestTheSecondLookFindsWhatNobodyAnnounced(t *testing.T) {
 		if len(b.Events) != 1 {
 			t.Fatalf("got %+v", b)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(6 * time.Second):
 		t.Fatal("the second look didn't wake it")
 	}
 }

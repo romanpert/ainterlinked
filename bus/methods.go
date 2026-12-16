@@ -451,7 +451,7 @@ func topics(c *call, _ *topicsIn) (any, int64, error) {
 	}
 	defer rows.Close()
 	type topic struct {
-		Name string `json:"tema"`
+		Name string `json:"tema_ajeno"` // someone else chose it
 		N    int    `json:"suscritos"`
 	}
 	all := []topic{}

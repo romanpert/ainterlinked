@@ -95,7 +95,7 @@ func create(ctx context.Context, c execer, name, from string) error {
 }
 
 // New returns a migrated, empty database, dropped when the test ends.
-func New(t testing.TB, emitted func(org string)) *Database {
+func New(t testing.TB, emitted func(org string, events []core.Event)) *Database {
 	t.Helper()
 	if os.Getenv(Env) == "" {
 		t.Skipf("%s not set: needs a throwaway Postgres", Env)

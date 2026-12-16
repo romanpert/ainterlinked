@@ -12,31 +12,31 @@ func TestABusyOrganizationMakesOnlyItselfWait(t *testing.T) {
 	g := newGate(6)
 	ctx := context.Background()
 	var leave []func()
-	enter := func(org string, write bool) (func(), bool) {
+	enter := func(org string, u use) (func(), bool) {
 		c, stop := context.WithTimeout(ctx, 100*time.Millisecond)
 		defer stop()
-		f, err := g.enter(c, org, write)
+		f, err := g.enter(c, org, u)
 		return f, err == nil
 	}
 	for range readersPerOrg {
-		f, ok := enter("grande", false)
+		f, ok := enter("grande", reading)
 		if !ok {
 			t.Fatal("it can't even read")
 		}
 		leave = append(leave, f)
 	}
-	if _, ok := enter("grande", false); ok {
+	if _, ok := enter("grande", reading); ok {
 		t.Fatal("one organization took more readers than its share")
 	}
-	f, ok := enter("grande", true)
+	f, ok := enter("grande", writing)
 	if !ok {
 		t.Fatal("its reads keep it from writing")
 	}
 	leave = append(leave, f)
-	if _, ok := enter("grande", true); ok {
+	if _, ok := enter("grande", writing); ok {
 		t.Fatal("two writers at once in one organization")
 	}
-	f, ok = enter("chica", false)
+	f, ok = enter("chica", reading)
 	if !ok {
 		t.Fatal("the other organization waits for the busy one")
 	}
@@ -54,7 +54,7 @@ func TestABusyOrganizationMakesOnlyItselfWait(t *testing.T) {
 func TestTurnsGoRoundOrganizations(t *testing.T) {
 	g := newGate(1)
 	ctx := context.Background()
-	hold, err := g.enter(ctx, "x", false)
+	hold, err := g.enter(ctx, "x", reading)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestTurnsGoRoundOrganizations(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			f, err := g.enter(ctx, org, false)
+			f, err := g.enter(ctx, org, reading)
 			if err != nil {
 				t.Error(err)
 				return
@@ -101,7 +101,7 @@ func TestTheGateHoldsUnderLoad(t *testing.T) {
 				go func() { time.Sleep(time.Millisecond); stop() }()
 			}
 			defer stop()
-			f, err := g.enter(ctx, string(rune('a'+i%5)), i%3 == 0)
+			f, err := g.enter(ctx, string(rune('a'+i%5)), use(i%3))
 			if err != nil {
 				return
 			}
@@ -143,4 +143,39 @@ func TestBucketsRefillAndChargeAllOrNone(t *testing.T) {
 	if r.take(a) != 0 {
 		t.Fatal("it came back when told and it doesn't fit")
 	}
+}
+
+// Two hundred streams look at once and someone asks for their mailbox.
+func TestAskingGoesBeforeStreams(t *testing.T) {
+	g := newGate(17)
+	ctx := context.Background()
+	hold, err := g.enter(ctx, "una", looking)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, stop := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	for range maxWaiting + 10 {
+		wg.Add(1)
+		go func() { defer wg.Done(); _, _ = g.enter(c, "una", looking) }()
+	}
+	for {
+		g.mu.Lock()
+		n := len(g.orgs["una"].waiting)
+		g.mu.Unlock()
+		if n == maxWaiting+10 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	quick, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	leave, err := g.enter(quick, "una", reading)
+	if err != nil {
+		t.Fatalf("someone asking waits behind the streams: %v", err)
+	}
+	leave()
+	stop()
+	wg.Wait()
+	hold()
 }

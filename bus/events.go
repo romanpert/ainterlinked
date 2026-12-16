@@ -2,6 +2,8 @@ package bus
 
 import (
 	"context"
+	"math/rand/v2"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,6 +56,10 @@ func (b *Bus) parseCursor(s string) (seq int64, ok bool) {
 	return seq, err == nil && seq >= 0
 }
 
+// spread is how far apart those waiting look when something concerns a
+// whole space. All of them at once would make everyone else wait.
+const spread = 3 * time.Second
+
 // Poll returns what happened after a cursor ("" = from now on), waiting up
 // to wait when there is nothing yet.
 func (b *Bus) Poll(ctx context.Context, a Actor, since string, wait time.Duration) (Batch, error) {
@@ -61,12 +67,12 @@ func (b *Bus) Poll(ctx context.Context, a Actor, since string, wait time.Duratio
 		b.denied(ctx, a, "eventos", "", err)
 		return Batch{}, err
 	}
-	done, err := b.flows.open(a, b.limits.get(a.Org))
+	l, err := b.flows.open(a, b.limits.get(a.Org))
 	if err != nil {
 		return Batch{}, err
 	}
-	defer done()
-	return b.poll(ctx, a, since, min(max(wait, 0), MaxPoll))
+	defer b.flows.close(l)
+	return b.listen(ctx, a, l, since, min(max(wait, 0), MaxPoll), true)
 }
 
 // Stream sends every batch to fn until the context ends, fn fails or the
@@ -77,11 +83,12 @@ func (b *Bus) Stream(ctx context.Context, a Actor, since string, fn func(Batch) 
 		b.denied(ctx, a, "eventos", "", err)
 		return err
 	}
-	done, err := b.flows.open(a, b.limits.get(a.Org))
+	l, err := b.flows.open(a, b.limits.get(a.Org))
 	if err != nil {
 		return err
 	}
-	defer done()
+	defer b.flows.close(l)
+	look := true
 	for first := true; ; first = false {
 		left := a.Expires.Sub(b.now())
 		if left <= 0 {
@@ -91,7 +98,7 @@ func (b *Bus) Stream(ctx context.Context, a Actor, since string, fn func(Batch) 
 		if first && since == "" {
 			wait = 0 // say at once where "now" is, to resume from there
 		}
-		batch, err := b.poll(ctx, a, since, wait)
+		batch, err := b.listen(ctx, a, l, since, wait, look)
 		if err != nil {
 			return err
 		}
@@ -99,6 +106,9 @@ func (b *Bus) Stream(ctx context.Context, a Actor, since string, fn func(Batch) 
 			return err
 		}
 		since = batch.Cursor
+		// What came after that look has rung. Without news it looks anyway,
+		// and so finds out that the pass was revoked.
+		look = len(batch.Events) == 0 || len(batch.Events) == eventsPerBatch
 	}
 }
 
@@ -112,18 +122,37 @@ func (b *Bus) mayListen(a Actor) error {
 	return nil
 }
 
-func (b *Bus) poll(ctx context.Context, a Actor, since string, wait time.Duration) (Batch, error) {
+// listen returns what there is after a cursor, or waits for it. look false
+// means it was just looked at: only a ring is worth another look.
+func (b *Bus) listen(ctx context.Context, a Actor, l *listener, since string, wait time.Duration, look bool) (Batch, error) {
 	deadline := time.NewTimer(wait)
 	defer deadline.Stop()
+	batch := Batch{Events: []Event{}, Cursor: since}
 	for {
-		bell := b.flows.bell(a.Org) // before looking, so nothing falls in between
-		batch, err := b.eventsAfter(ctx, a, since)
-		if err != nil || len(batch.Events) > 0 || batch.Restart || wait == 0 {
-			return batch, err
+		if look {
+			l.quiet() // before looking, so nothing falls in between
+			next, err := b.eventsAfter(ctx, a, since)
+			switch {
+			case CodeOf(err) == CodeBusy && err != nil && wait > 0 && since != "":
+				l.ring(l.soon) // the service is full, the stream isn't broken: again in a while
+			case err != nil || len(next.Events) > 0 || next.Restart || wait == 0:
+				return next, err
+			default:
+				batch, since = next, next.Cursor
+			}
 		}
-		since = batch.Cursor
+		look = true
 		select {
-		case <-bell:
+		case <-l.now:
+		case <-l.soon:
+			select {
+			case <-l.now:
+			case <-time.After(rand.N(spread)):
+			case <-deadline.C:
+				return batch, nil
+			case <-ctx.Done():
+				return batch, ctx.Err()
+			}
 		case <-deadline.C:
 			return batch, nil
 		case <-ctx.Done():
@@ -133,7 +162,7 @@ func (b *Bus) poll(ctx context.Context, a Actor, since string, wait time.Duratio
 }
 
 func (b *Bus) eventsAfter(ctx context.Context, a Actor, since string) (Batch, error) {
-	leave, err := b.gate.enter(ctx, a.Org, false)
+	leave, err := b.gate.enter(ctx, a.Org, looking)
 	if err != nil {
 		return Batch{}, err
 	}
@@ -205,90 +234,125 @@ func (b *Bus) eventsAfter(ctx context.Context, a Actor, since string) (Batch, er
 }
 
 // flows are the callers waiting for events. They hold no connection: they
-// wait in memory for their organization's bell.
+// wait in memory to be rung.
 type flows struct {
-	mu    sync.Mutex
-	bells map[string]chan struct{}
-	count map[string]int // "org" and "org|persona"
-	last  map[string]int64
+	mu        sync.Mutex
+	listeners map[string]map[*listener]bool // by organization
+	count     map[string]int                // "org|persona"
+	announced map[string]int64              // the last event of each that rang
 }
 
-func (f *flows) open(a Actor, l Limits) (func(), error) {
+// listener is one of them. A ring while it is busy isn't lost.
+type listener struct {
+	org, person   string
+	posts, spaces []string
+	now           chan struct{} // something for them
+	soon          chan struct{} // something for their whole space
+}
+
+func (l *listener) ring(c chan struct{}) {
+	select {
+	case c <- struct{}{}:
+	default: // it has rung already
+	}
+}
+
+func (l *listener) quiet() {
+	for _, c := range []chan struct{}{l.now, l.soon} {
+		select {
+		case <-c:
+		default:
+		}
+	}
+}
+
+func (f *flows) open(a Actor, lim Limits) (*listener, error) {
+	l := &listener{org: a.Org, person: a.Org + "|" + a.Person, spaces: a.Spaces, now: make(chan struct{}, 1), soon: make(chan struct{}, 1)}
+	for _, s := range a.Spaces {
+		l.posts = append(l.posts, a.PostIn(s))
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.count == nil {
-		f.count = map[string]int{}
+	if f.listeners == nil {
+		f.listeners, f.count, f.announced = map[string]map[*listener]bool{}, map[string]int{}, map[string]int64{}
 	}
-	org, person := a.Org, a.Org+"|"+a.Person
-	if f.count[org] >= l.Streams || f.count[person] >= l.StreamsPerson {
+	if len(f.listeners[l.org]) >= lim.Streams || f.count[l.person] >= lim.StreamsPerson {
 		return nil, &Error{Code: CodeTooMany, Retry: 5 * time.Second}
 	}
-	f.count[org]++
-	f.count[person]++
-	return func() {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		for _, k := range []string{org, person} {
-			if f.count[k]--; f.count[k] <= 0 {
-				delete(f.count, k)
+	if f.listeners[l.org] == nil {
+		f.listeners[l.org] = map[*listener]bool{}
+	}
+	f.listeners[l.org][l] = true
+	f.count[l.person]++
+	return l, nil
+}
+
+func (f *flows) close(l *listener) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if delete(f.listeners[l.org], l); len(f.listeners[l.org]) == 0 {
+		delete(f.listeners, l.org)
+	}
+	if f.count[l.person]--; f.count[l.person] <= 0 {
+		delete(f.count, l.person)
+	}
+}
+
+// Announce rings those an organization's new events are for: at once for
+// what is sent to them, and spread out for what concerns a space. The store
+// calls it after each transaction that emitted (postgres.Config.Emitted).
+func (b *Bus) Announce(org string, events []core.Event) {
+	f := &b.flows
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for l := range f.listeners[org] {
+		for _, e := range events {
+			if e.To != "" && slices.Contains(l.posts, e.To) {
+				l.ring(l.now)
+			} else if e.To == "" && slices.Contains(l.spaces, e.Space) {
+				l.ring(l.soon)
 			}
 		}
-	}, nil
-}
-
-// bell is closed when something happens in an organization.
-func (f *flows) bell(org string) <-chan struct{} {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.bells == nil {
-		f.bells = map[string]chan struct{}{}
 	}
-	if f.bells[org] == nil {
-		f.bells[org] = make(chan struct{})
-	}
-	return f.bells[org]
-}
-
-func (f *flows) ring(org string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if c := f.bells[org]; c != nil {
-		close(c)
-		delete(f.bells, org)
+	if f.announced != nil && len(events) > 0 {
+		f.announced[org] = max(f.announced[org], events[len(events)-1].ID)
 	}
 }
 
-func (f *flows) anyone() bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.bells) > 0
+// Wake makes everyone waiting in an organization look now: it was stopped,
+// or someone was revoked.
+func (b *Bus) Wake(org string) {
+	b.flows.mu.Lock()
+	defer b.flows.mu.Unlock()
+	for l := range b.flows.listeners[org] {
+		l.ring(l.now)
+	}
 }
 
-// Wake tells those waiting that an organization has news. The store calls it
-// after each transaction that emitted (postgres.Config.Emitted).
-func (b *Bus) Wake(org string) { b.flows.ring(org) }
-
-// Look wakes whoever has news that Wake didn't announce: once a second, one
-// question for every organization, and none when nobody is waiting.
+// Look rings for news nobody announced: once a second, one question for
+// every organization, and none when nobody is waiting.
 func (b *Bus) Look(ctx context.Context) error {
-	if !b.flows.anyone() {
+	f := &b.flows
+	f.mu.Lock()
+	anyone := len(f.listeners) > 0
+	f.mu.Unlock()
+	if !anyone {
 		return nil
 	}
 	seqs, err := b.db.Sequences(ctx)
 	if err != nil {
 		return err
 	}
-	b.flows.mu.Lock()
-	var news []string
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for org, n := range seqs {
-		if b.flows.last[org] != n {
-			news = append(news, org)
+		if n <= f.announced[org] {
+			continue
 		}
-	}
-	b.flows.last = seqs
-	b.flows.mu.Unlock()
-	for _, org := range news {
-		b.flows.ring(org)
+		f.announced[org] = n
+		for l := range f.listeners[org] {
+			l.ring(l.soon)
+		}
 	}
 	return nil
 }

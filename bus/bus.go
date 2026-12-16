@@ -174,7 +174,11 @@ func (b *Bus) serve(ctx context.Context, a Actor, m method, r Request, p params,
 			return nil, &Error{Code: CodeTooMany, Retry: wait}
 		}
 	}
-	leave, err := b.gate.enter(ctx, a.Org, m.write)
+	use := reading
+	if m.write {
+		use = writing
+	}
+	leave, err := b.gate.enter(ctx, a.Org, use)
 	if err != nil {
 		return nil, err
 	}
@@ -332,7 +336,7 @@ func (b *Bus) denied(ctx context.Context, a Actor, method, space string, why err
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	leave, err := b.gate.enter(ctx, a.Org, true)
+	leave, err := b.gate.enter(ctx, a.Org, writing)
 	if err != nil {
 		return
 	}

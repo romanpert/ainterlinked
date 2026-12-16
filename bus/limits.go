@@ -133,9 +133,11 @@ func (r *rates) take(list ...charge) time.Duration {
 }
 
 // gate hands out the database's connections. One organization holds at most
-// one writing and three reading; those waiting do so in memory, without a
-// connection, and are served in turns between organizations, so a busy one
-// makes itself wait and not the rest.
+// one writing and three reading, of them one for event streams: hundreds may
+// want to look at the same moment, and someone asking goes before them.
+// Those waiting do so in memory, without a connection, and are served in
+// turns between organizations, so a busy one makes itself wait and not the
+// rest.
 type gate struct {
 	mu    sync.Mutex
 	free  int
@@ -143,13 +145,41 @@ type gate struct {
 	turns []string // organizations with someone waiting, next first
 }
 
+// use is what a connection is wanted for.
+type use int
+
+const (
+	reading use = iota
+	writing
+	looking // for events
+	uses
+)
+
 type lane struct {
-	writing, reading int
-	waiting          []*waiter
+	held    [uses]int
+	waiting []*waiter
+}
+
+func (l *lane) fits(u use) bool {
+	if u == writing {
+		return l.held[writing] < writersPerOrg
+	}
+	return l.held[reading]+l.held[looking] < readersPerOrg && (u == reading || l.held[looking] < lookersPerOrg)
+}
+
+// asking are those waiting who aren't event streams, which have a limit of
+// their own.
+func (l *lane) asking() (n int) {
+	for _, w := range l.waiting {
+		if w.use != looking {
+			n++
+		}
+	}
+	return n
 }
 
 type waiter struct {
-	write bool
+	use   use
 	ready chan struct{}
 	gone  bool
 }
@@ -157,6 +187,7 @@ type waiter struct {
 const (
 	writersPerOrg = 1
 	readersPerOrg = 3
+	lookersPerOrg = 1 // of those three
 	// maxWaiting bounds what one organization may keep in memory.
 	maxWaiting = 200
 	// maxWait is how long a request waits for its turn.
@@ -166,18 +197,18 @@ const (
 func newGate(conns int) *gate { return &gate{free: conns, orgs: map[string]*lane{}} }
 
 // enter waits for a turn and returns what gives it back.
-func (g *gate) enter(ctx context.Context, org string, write bool) (func(), error) {
+func (g *gate) enter(ctx context.Context, org string, u use) (func(), error) {
 	g.mu.Lock()
 	l := g.orgs[org]
 	if l == nil {
 		l = &lane{}
 		g.orgs[org] = l
 	}
-	if len(l.waiting) >= maxWaiting {
+	if u != looking && l.asking() >= maxWaiting {
 		g.mu.Unlock()
 		return nil, &Error{Code: CodeBusy, Retry: time.Second, why: "too many waiting"}
 	}
-	w := &waiter{write: write, ready: make(chan struct{})}
+	w := &waiter{use: u, ready: make(chan struct{})}
 	if len(l.waiting) == 0 {
 		g.turns = append(g.turns, org)
 	}
@@ -185,7 +216,7 @@ func (g *gate) enter(ctx context.Context, org string, write bool) (func(), error
 	g.serve()
 	g.mu.Unlock()
 
-	leave := func() { g.leave(org, write) }
+	leave := func() { g.leave(org, u) }
 	timer := time.NewTimer(maxWait)
 	defer timer.Stop()
 	select {
@@ -210,15 +241,10 @@ func (g *gate) enter(ctx context.Context, org string, write bool) (func(), error
 	return nil, &Error{Code: CodeBusy, Retry: time.Second, why: "no turn in time"}
 }
 
-func (g *gate) leave(org string, write bool) {
+func (g *gate) leave(org string, u use) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	l := g.orgs[org]
-	if write {
-		l.writing--
-	} else {
-		l.reading--
-	}
+	g.orgs[org].held[u]--
 	g.free++
 	g.serve()
 	g.drop(org)
@@ -252,7 +278,7 @@ func (g *gate) serve() {
 
 // drop forgets an organization that holds nothing and waits for nothing.
 func (g *gate) drop(org string) {
-	if l := g.orgs[org]; l != nil && l.writing+l.reading+len(l.waiting) == 0 {
+	if l := g.orgs[org]; l != nil && l.held == [uses]int{} && len(l.waiting) == 0 {
 		delete(g.orgs, org)
 	}
 }
@@ -262,16 +288,11 @@ func (l *lane) next(free bool) bool {
 	keep := l.waiting[:0]
 	in := false
 	for _, w := range l.waiting {
-		fits := w.write && l.writing < writersPerOrg || !w.write && l.reading < readersPerOrg
 		switch {
 		case w.gone:
-		case !in && free && fits:
+		case !in && free && l.fits(w.use):
 			in = true
-			if w.write {
-				l.writing++
-			} else {
-				l.reading++
-			}
+			l.held[w.use]++
 			close(w.ready)
 		default:
 			keep = append(keep, w)
