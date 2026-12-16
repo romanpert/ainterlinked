@@ -153,20 +153,22 @@ func PeerMessages(list []core.Message, maxChars int) string {
 		var one strings.Builder
 		// The id leads; the nonce comes last and labelled, so no model takes it
 		// for the id it should reply to.
-		fmt.Fprintf(&one, "<<peer-message #%d from %s to %s, %s ago", m.ID, m.From, m.Target, Ago(m.CreatedAt))
+		// What the sender wrote freely (subject, target) goes inside the fence.
+		fmt.Fprintf(&one, "<<peer-message #%d from %s, %s ago", m.ID, m.From, Ago(m.CreatedAt))
 		if m.ThreadID != m.ID && m.ThreadID != 0 {
 			fmt.Fprintf(&one, ", thread #%d", m.ThreadID)
 		}
 		if m.Urgent {
 			one.WriteString(", urgent")
 		}
-		if m.Subject != "" {
-			fmt.Fprintf(&one, ", subject: %s", strings.ReplaceAll(m.Subject, nonce, ""))
-		}
 		if m.Shortened > 0 {
 			fmt.Fprintf(&one, ", a gist of ~%s tokens: get_thread %d for all of it", core.FormatTokens(int64(m.Shortened/4)), m.ID)
 		}
-		fmt.Fprintf(&one, " | fence %s>>\n%s\n<<end #%d | fence %s>>\n", nonce, strings.TrimRight(body, "\n"), m.ID, nonce)
+		fmt.Fprintf(&one, " | fence %s>>\nto: %s\n", nonce, strings.ReplaceAll(oneLine(m.Target), nonce, ""))
+		if m.Subject != "" {
+			fmt.Fprintf(&one, "subject: %s\n", strings.ReplaceAll(oneLine(m.Subject), nonce, ""))
+		}
+		fmt.Fprintf(&one, "\n%s\n<<end #%d | fence %s>>\n", strings.TrimRight(body, "\n"), m.ID, nonce)
 		s := one.String()
 		if maxChars > 0 && b.Len()+len(s) > maxChars && i > 0 {
 			// Already marked read: name them so nothing is silently lost.

@@ -161,8 +161,19 @@ Across vendors, Claude Code and Codex CLI 0.171 worked on one project in a live 
 - **Hub.** One SQLite database in WAL mode (`~/.ainterlinked/hub.db`) shared by every process on the machine. There is no daemon to keep running. Writes are short transactions, and claims and reservations are atomic.
 - **Identity.** Each harness session starts its own `ainterlinked mcp` process, so the process lifetime is the agent's presence: it registers, heartbeats and leaves on exit. Hook processes find the same agent by walking up the process tree, skipping shells and launchers, to the harness process that spawned both. A resumed session (same session id) gets its old name and unread mail back.
 - **Names.** `<harness>@<project>`, for example `claude@api` or `codex@api-2`. They are unique among online agents and not recycled for 24 hours. Rename with `set_status name=reviewer` or start with `ainterlinked launch codex --name reviewer --role "code review"`.
-- **One machine.** The hub is this machine's: nothing listens on the network, and nothing joins it from elsewhere.
+- **One machine.** The hub is this machine's: nothing listens on the network, and nothing joins it from elsewhere. An application with many organizations runs [the service](#the-bus-inside-your-own-application) instead, which is another program.
 - **Dashboard.** `ainterlinked serve` opens a live switchboard at http://127.0.0.1:7717 with agents, the board, reservations, messages and activity, and lets you send as `human`.
+
+## The bus inside your own application
+
+`ainterlinked-server` is the same bus for an application that hosts agents of many organizations: presence, messages, topics, handovers and events over HTTP and Postgres, with no task board or file reservations. It is a separate binary, so the local one stays as small as it is and never listens.
+
+- **Your application says who is calling.** It signs a short pass per request, and the service holds only public keys. People, agents and Claude Code sessions go through your application, not to the service.
+- **Organizations can't see each other.** Postgres row security holds it, not only the queries. The service refuses to start, and stops, if that doesn't hold.
+- **What others write is data.** The Python client never prints it by accident, and hands it to a model inside a fence.
+- **Ready for models.** The client brings six tool definitions and what runs them, and an example MCP server that puts them in Claude Code.
+
+How to run it: [docs/servicio.md](docs/servicio.md). The Python client: [clients/python](clients/python/README.md). Why it is the way it is: [docs/multiempresa.md](docs/multiempresa.md). These three are in Spanish, and so are the names in its API. It is new: tested, and not yet run by anyone in production.
 
 ## CLI
 
@@ -260,6 +271,7 @@ Version 0.1, beta. Works today:
 
 Known limits:
 
+- Claude Code has a `SendMessage` and a `ListAgents` of its own, which reach Claude sessions only. ainterlinked tells each session which tools are the bus's (`mcp__ainterlinked__*`), but a small model may still take the wrong one.
 - An idle session in a turn-tier harness gets its mail at the next prompt or tool call, not instantly. Only push-tier harnesses wake up.
 - Agents that live in someone's cloud (Grok Bot and similar) can't join: the hub is this machine's, and they don't take MCP servers on localhost.
 - Codex desktop and similar apps that host several conversations in one process show up as one agent.
@@ -273,7 +285,7 @@ See [docs/landscape.md](docs/landscape.md) for how this compares with Claude Cod
 ## Development
 
 ```sh
-go test ./...                       # unit tests
+go test ./...                       # unit tests (the service's need AINTERLINKED_TEST_PG, a throwaway Postgres, or are skipped)
 go build -o bin/ainterlinked ./cmd/ainterlinked
 node scripts/e2e.mjs                # real processes, no model calls
 python packaging/pypi/build_wheels.py --version 0.1.0   # all platform wheels into dist/

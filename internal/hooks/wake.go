@@ -12,6 +12,7 @@ import (
 
 	"github.com/romanpert/ainterlinked/internal/config"
 	"github.com/romanpert/ainterlinked/internal/core"
+	wiring "github.com/romanpert/ainterlinked/internal/harness"
 	"github.com/romanpert/ainterlinked/internal/hub"
 	"github.com/romanpert/ainterlinked/internal/proc"
 	"github.com/romanpert/ainterlinked/internal/session"
@@ -185,7 +186,7 @@ func tryWake(ctx context.Context, cfg config.Config, c hub.Client, id string) (t
 	if err := c.Call(ctx, "wake", hub.AgentParam{Agent: id}, &allowed); err != nil || !allowed {
 		return "", false, err
 	}
-	text = Inject(ctx, c, id, cfg.Delivery, p, transcript.WakeMark+" Peer agents wrote to you while you were idle. Handle it (reply with send_message if useful), then stop.\n\n", true)
+	text = Inject(ctx, c, a, cfg.Delivery, p, transcript.WakeMark+" Peer agents wrote to you while you were idle. Handle it (reply with "+wiring.ToolHint(a.Harness, "send_message")+" if useful), then stop.\n\n", true)
 	if text == "" {
 		return "", false, nil
 	}

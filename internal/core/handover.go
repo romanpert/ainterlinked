@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/romanpert/ainterlinked/internal/redact"
 	"github.com/romanpert/ainterlinked/internal/transcript"
 )
 
@@ -55,9 +54,13 @@ type HandoverNoteReq struct {
 	Note  string `json:"note"`
 }
 
+// Where a handover comes from.
 const (
-	sourceAuto  = "auto"
-	sourceAgent = "agent"
+	SourceAuto  = "auto"  // the hub, from the session's transcript
+	SourceAgent = "agent" // the agent's own note
+)
+
+const (
 	// maxNote bounds a handover an agent writes itself.
 	maxNote = 16000
 	// handoversListed bounds the handover tool's list.
@@ -73,32 +76,29 @@ func (s *Store) LeaveHandover(ctx context.Context, r HandoverNoteReq) (Handover,
 	if err != nil {
 		return Handover{}, err
 	}
-	note := redact.Secrets(strings.TrimSpace(r.Note))
-	if note == "" {
-		return Handover{}, errors.New("an empty note hands nothing over")
-	}
-	if len(note) > maxNote {
-		return Handover{}, fmt.Errorf("a note is at most %d characters; point to files for the rest", maxNote)
+	note, err := CheckNote(r.Note)
+	if err != nil {
+		return Handover{}, err
 	}
 	h := Handover{AgentID: me.ID, Name: me.Name, Harness: me.Harness, ProjectPath: me.ProjectPath, Branch: me.Branch,
-		Source: sourceAgent, Gist: clip(strings.Join(strings.Fields(note), " "), 160), Body: note, machine: me.Machine}
+		Source: SourceAgent, Gist: clip(strings.Join(strings.Fields(note), " "), 160), Body: note, machine: me.Machine}
 	return h, s.saveHandover(ctx, h, me.SessionID)
 }
 
-// saveHandover stores h as the handover of that session, replacing the
-// previous one, except that an automatic one never replaces an agent's own.
-// Credential-looking text is hidden first: a handover is read by other
-// sessions, possibly of other providers. The gist is one line of text.
+// saveHandover stores h (PutHandover) with where it was left: the checkout
+// is what decides here who is offered it.
 func (s *Store) saveHandover(ctx context.Context, h Handover, session string) error {
-	h.Body = redact.Secrets(h.Body)
-	h.Gist = oneLine(redact.Secrets(h.Gist), 160)
-	_, err := s.db.ExecContext(ctx, `INSERT INTO handovers(agent_id,session_id,name,harness,machine,project_path,branch,source,gist,body,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(agent_id,session_id) DO UPDATE SET name=excluded.name, branch=excluded.branch, source=excluded.source,
-		  gist=excluded.gist, body=excluded.body, created_at=excluded.created_at, taken_by=''
-		WHERE handovers.source<>'agent' OR excluded.source='agent'`,
-		h.AgentID, session, h.Name, h.Harness, h.machine, h.ProjectPath, h.Branch, h.Source, h.Gist, h.Body, s.ms())
-	return err
+	return s.tx(ctx, func(tx Tx) error {
+		h.CreatedAt = s.ms()
+		id, err := PutHandover(tx, h, session, h.ProjectPath)
+		if err != nil || id == 0 {
+			return err
+		}
+		// A later note of the same session stays offered where the first was.
+		_, err = tx.Exec(`UPDATE handovers SET branch=?, machine=CASE WHEN project_path='' THEN ? ELSE machine END,
+			project_path=CASE WHEN project_path='' THEN ? ELSE project_path END WHERE id=?`, h.Branch, h.machine, h.ProjectPath, id)
+		return err
+	})
 }
 
 // WriteHandovers writes the handovers of up to n sessions that have left
@@ -138,7 +138,7 @@ func (s *Store) WriteHandovers(ctx context.Context, n int, read func(harness, se
 	for _, l := range todo {
 		got, ok := read(l.h.Harness, l.session, l.h.ProjectPath)
 		h := l.h
-		h.Source = sourceAuto
+		h.Source = SourceAuto
 		if ok {
 			h.Gist, h.Body = got.Gist, got.Body
 		}
@@ -214,7 +214,7 @@ func (s *Store) GetHandover(ctx context.Context, r HandoverReq) (Handover, error
 
 // takeHandovers gives the handovers of an agent whose work is continued to
 // its successor (continue_as): they stop being offered to others.
-func takeHandovers(tx *sql.Tx, from, to string) error {
+func takeHandovers(tx Tx, from, to string) error {
 	_, err := tx.Exec(`UPDATE handovers SET taken_by=? WHERE agent_id=? AND taken_by=''`, to, from)
 	return err
 }

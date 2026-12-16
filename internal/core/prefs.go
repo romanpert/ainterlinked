@@ -84,103 +84,62 @@ func normTopic(t string) string {
 
 // GetPrefs returns an agent's prefs (defaults left as zero values).
 func (s *Store) GetPrefs(ctx context.Context, agent string) (Prefs, error) {
-	return s.prefs(ctx, s.db, agent)
+	return ReadPrefs(s.reading(ctx), agent)
 }
 
-func (s *Store) prefs(ctx context.Context, q interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}, agent string) (Prefs, error) {
+// ReadPrefs returns a mailbox's settings and topics.
+func ReadPrefs(q Querier, agent string) (Prefs, error) {
 	var p Prefs
-	err := q.QueryRowContext(ctx, `SELECT broadcasts,inject,max_messages,max_chars,inline_chars FROM prefs WHERE agent_id=?`, agent).
+	err := q.QueryRow(`SELECT broadcasts,inject,max_messages,max_chars,inline_chars FROM prefs WHERE agent_id=?`, agent).
 		Scan(&p.Broadcasts, &p.Inject, &p.MaxMessages, &p.MaxChars, &p.InlineChars)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return p, err
 	}
-	rows, err := q.QueryContext(ctx, `SELECT topic,mode FROM subscriptions WHERE agent_id=? ORDER BY topic`, agent)
-	if err != nil {
-		return p, err
+	p.Topics, err = Followed(q, agent)
+	return p, err
+}
+
+func checkPrefs(r PrefsReq) error {
+	if r.Broadcasts != "" && !validMode(r.Broadcasts, true) {
+		return errors.New("broadcasts must be full, brief or off")
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var t, m string
-		if err := rows.Scan(&t, &m); err != nil {
-			return p, err
-		}
-		if p.Topics == nil {
-			p.Topics = map[string]string{}
-		}
-		p.Topics[t] = m
+	if r.Inject != "" && !validInject(r.Inject) {
+		return errors.New("inject must be every_tool, turn or manual")
 	}
-	return p, rows.Err()
+	if r.MaxMessages < 0 || r.MaxMessages > maxPrefMessages {
+		return fmt.Errorf("max_messages must be 1-%d", maxPrefMessages)
+	}
+	if r.MaxChars < 0 || (r.MaxChars > 0 && r.MaxChars < 500) || r.MaxChars > maxPrefChars {
+		return fmt.Errorf("max_chars must be 500-%d", maxPrefChars)
+	}
+	if r.InlineChars < 0 || (r.InlineChars > 0 && r.InlineChars < minInlineChars) || r.InlineChars > maxPrefChars {
+		return fmt.Errorf("inline_chars must be %d-%d", minInlineChars, maxPrefChars)
+	}
+	return nil
 }
 
 // SetPrefs applies an agent's own delivery settings and returns the result.
 func (s *Store) SetPrefs(ctx context.Context, r PrefsReq) (Prefs, error) {
-	if r.Broadcasts != "" && !validMode(r.Broadcasts, true) {
-		return Prefs{}, errors.New("broadcasts must be full, brief or off")
-	}
-	if r.Inject != "" && !validInject(r.Inject) {
-		return Prefs{}, errors.New("inject must be every_tool, turn or manual")
-	}
-	if r.MaxMessages < 0 || r.MaxMessages > maxPrefMessages {
-		return Prefs{}, fmt.Errorf("max_messages must be 1-%d", maxPrefMessages)
-	}
-	if r.MaxChars < 0 || (r.MaxChars > 0 && r.MaxChars < 500) || r.MaxChars > maxPrefChars {
-		return Prefs{}, fmt.Errorf("max_chars must be 500-%d", maxPrefChars)
-	}
-	if r.InlineChars < 0 || (r.InlineChars > 0 && r.InlineChars < minInlineChars) || r.InlineChars > maxPrefChars {
-		return Prefs{}, fmt.Errorf("inline_chars must be %d-%d", minInlineChars, maxPrefChars)
+	if err := checkPrefs(r); err != nil {
+		return Prefs{}, err
 	}
 	me, err := s.Get(ctx, r.Agent)
 	if err != nil {
 		return Prefs{}, err
 	}
-	err = s.tx(ctx, func(tx *sql.Tx) error {
-		if r.Reset {
-			if _, err := tx.Exec(`DELETE FROM prefs WHERE agent_id=?`, me.ID); err != nil {
-				return err
-			}
-		}
-		_, err := tx.Exec(`INSERT INTO prefs(agent_id,broadcasts,inject,max_messages,max_chars,inline_chars) VALUES(?,?,?,?,?,?)
-			ON CONFLICT(agent_id) DO UPDATE SET
-			  broadcasts=CASE WHEN excluded.broadcasts<>'' THEN excluded.broadcasts ELSE broadcasts END,
-			  inject=CASE WHEN excluded.inject<>'' THEN excluded.inject ELSE inject END,
-			  max_messages=CASE WHEN excluded.max_messages>0 THEN excluded.max_messages ELSE max_messages END,
-			  max_chars=CASE WHEN excluded.max_chars>0 THEN excluded.max_chars ELSE max_chars END,
-			  inline_chars=CASE WHEN excluded.inline_chars>0 THEN excluded.inline_chars ELSE inline_chars END`,
-			me.ID, r.Broadcasts, r.Inject, r.MaxMessages, r.MaxChars, r.InlineChars)
-		if err != nil {
+	err = s.tx(ctx, func(tx Tx) error {
+		if err := PutPrefs(tx, me.ID, r); err != nil {
 			return err
 		}
 		for _, raw := range r.Unsubscribe {
-			if _, err := tx.Exec(`DELETE FROM subscriptions WHERE agent_id=? AND topic=?`, me.ID, normTopic(raw)); err != nil {
+			if err := Unfollow(tx, me.ID, raw); err != nil {
 				return err
 			}
 		}
 		for _, raw := range r.Subscribe {
-			topic, mode := raw, ModeFull
-			if i := strings.LastIndex(raw, ":"); i > 0 {
-				topic, mode = raw[:i], strings.ToLower(strings.TrimSpace(raw[i+1:]))
+			if err := Follow(tx, me.ID, raw, me.ProjectPath); err != nil {
+				return fmt.Errorf("topic %q: %w", raw, err)
 			}
-			t := normTopic(topic)
-			if t == "" {
-				return fmt.Errorf("bad topic %q", raw)
-			}
-			if !validMode(mode, false) {
-				return fmt.Errorf("topic %q: mode must be full or brief", raw)
-			}
-			if _, err := tx.Exec(`INSERT INTO subscriptions(agent_id,topic,mode) VALUES(?,?,?)
-				ON CONFLICT(agent_id,topic) DO UPDATE SET mode=excluded.mode`, me.ID, t, mode); err != nil {
-				return err
-			}
-		}
-		var n int
-		if err := tx.QueryRow(`SELECT count(*) FROM subscriptions WHERE agent_id=?`, me.ID).Scan(&n); err != nil {
-			return err
-		}
-		if n > maxTopics {
-			return fmt.Errorf("at most %d topics", maxTopics)
 		}
 		return nil
 	})
@@ -227,12 +186,11 @@ func SortedTopics(m map[string]int) string {
 
 // broadcastMode is how group mail reaches an agent.
 func (s *Store) broadcastMode(ctx context.Context, agent string) string {
-	var m string
-	_ = s.db.QueryRowContext(ctx, `SELECT broadcasts FROM prefs WHERE agent_id=?`, agent).Scan(&m)
-	if validMode(m, true) {
-		return m
+	m, err := BroadcastMode(s.reading(ctx), agent)
+	if err != nil {
+		return DefaultBroadcasts
 	}
-	return DefaultBroadcasts
+	return m
 }
 
 // stronger keeps the richer of two delivery modes.

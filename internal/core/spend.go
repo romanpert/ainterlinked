@@ -160,7 +160,7 @@ func (s *Store) storeSpend(ctx context.Context, me Agent, ledger transcript.Ledg
 			by[senders[i]] = by[senders[i]].Add(part)
 		}
 	}
-	return s.tx(ctx, func(tx *sql.Tx) error {
+	return s.tx(ctx, func(tx Tx) error {
 		// A transcript only grows: a read in which any figure comes out
 		// smaller than what's recorded (a file swapped for an emptier one,
 		// a forged smaller total) is not believed, and the record stands.

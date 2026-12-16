@@ -71,7 +71,7 @@ func (s *Store) wokenUpTo(ctx context.Context, agent string) int64 {
 // it is tried: the turn it starts is peers'. Every way of waking asks here.
 func (s *Store) Wake(ctx context.Context, agent string) (bool, error) {
 	ok := false
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	err := s.tx(ctx, func(tx Tx) error {
 		held := heldIn(tx, agent)
 		if s.lim().HeldOut(held) {
 			return nil

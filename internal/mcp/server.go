@@ -21,6 +21,7 @@ import (
 	"github.com/romanpert/ainterlinked/internal/config"
 	"github.com/romanpert/ainterlinked/internal/core"
 	"github.com/romanpert/ainterlinked/internal/env"
+	"github.com/romanpert/ainterlinked/internal/harness"
 	"github.com/romanpert/ainterlinked/internal/hooks"
 	"github.com/romanpert/ainterlinked/internal/hub"
 	"github.com/romanpert/ainterlinked/internal/render"
@@ -295,11 +296,15 @@ func (s *Server) handle(ctx context.Context, m rpcMsg) {
 			// started with the channel enabled (see `ainterlinked launch claude`).
 			caps["experimental"] = map[string]any{"claude/channel": map[string]any{}}
 		}
+		about := instructions
+		if mix := harness.Mixup(s.harness); mix != "" {
+			about += "\n- " + mix
+		}
 		s.reply(m.ID, map[string]any{
 			"protocolVersion": version,
 			"capabilities":    caps,
 			"serverInfo":      map[string]any{"name": "ainterlinked", "title": "ainterlinked agent bus", "version": Version},
-			"instructions":    instructions,
+			"instructions":    about,
 		})
 	case "ping":
 		s.reply(m.ID, map[string]any{})
@@ -506,7 +511,7 @@ func (s *Server) pushLoop() {
 		last, hour = time.Now(), append(hour, time.Now())
 		hooks.BumpHolds(id)
 		s.notify("notifications/claude/channel", map[string]any{
-			"content": render.PeerMessages(msgs, budget+800) + "\nReply with send_message (reply_to=<id>) only if it helps.",
+			"content": render.PeerMessages(msgs, budget+800) + "\nReply with " + harness.ToolHint(s.harness, "send_message") + " (reply_to=<id>) only if it helps.",
 			"meta":    map[string]string{"from": msgs[0].From, "message_id": fmt.Sprint(msgs[0].ID), "count": fmt.Sprint(len(msgs))},
 		})
 	}

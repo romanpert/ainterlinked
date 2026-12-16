@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"path"
@@ -10,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -167,7 +167,14 @@ func NormPattern(projectPath, p string) (string, error) {
 
 func isWindowsLike(p string) bool { return len(p) > 1 && p[1] == ':' || strings.Contains(p, `\`) }
 
-var globCache sync.Map // pattern -> *regexp.Regexp
+var (
+	globCache sync.Map // pattern -> *regexp.Regexp
+	globCount atomic.Int64
+)
+
+// maxGlobs bounds globCache: patterns come from agents. Past it the cache
+// starts over, which costs recompiling the patterns still in use.
+const maxGlobs = 1000
 
 func globRE(pat string) *regexp.Regexp {
 	if re, ok := globCache.Load(pat); ok {
@@ -196,6 +203,10 @@ func globRE(pat string) *regexp.Regexp {
 	}
 	b.WriteString("$")
 	re := regexp.MustCompile(b.String())
+	if globCount.Add(1) > maxGlobs {
+		globCache.Clear()
+		globCount.Store(1)
+	}
 	globCache.Store(pat, re)
 	return re
 }
@@ -224,12 +235,10 @@ func overlap(a, b string) bool {
 	return false
 }
 
-func (s *Store) liveLocks(ctx context.Context, q interface {
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}, projectPath string) ([]Lock, error) {
+func (s *Store) liveLocks(q Querier, projectPath string) ([]Lock, error) {
 	// "online" is decided by reap (heartbeat or live harness process); callers
 	// reap first so a dead agent's reservations don't count.
-	rows, err := q.QueryContext(ctx, `SELECT `+lockColsL+`, a.via, a.state, a.state_since
+	rows, err := q.Query(`SELECT `+lockColsL+`, a.via, a.state, a.state_since
 		FROM locks l JOIN agents a ON a.id=l.agent_id
 		WHERE (?='' OR l.project_path=?) AND l.expires_at>? AND a.online=1 ORDER BY l.project_path, l.pattern`,
 		projectPath, projectPath, s.ms())
@@ -295,11 +304,11 @@ func (s *Store) Reserve(ctx context.Context, r LockReq) (LockResult, error) {
 			r.Reason = fmt.Sprintf("task #%d: %s", t.ID, t.Title)
 		}
 	}
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.tx(ctx, func(tx Tx) error {
 		if err := s.settle(tx); err != nil {
 			return err
 		}
-		live, err := s.liveLocks(ctx, tx, me.ProjectPath)
+		live, err := s.liveLocks(tx, me.ProjectPath)
 		if err != nil {
 			return err
 		}
@@ -387,7 +396,7 @@ func (s *Store) Release(ctx context.Context, agent string, paths []string) (int,
 		return 0, err
 	}
 	var n int64
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.tx(ctx, func(tx Tx) error {
 		if len(paths) == 0 {
 			res, err := tx.Exec(`DELETE FROM locks WHERE agent_id=?`, me.ID)
 			if err != nil {
@@ -429,7 +438,7 @@ func (s *Store) Locks(ctx context.Context, projectPath string) ([]Lock, error) {
 	if err := s.tx(ctx, s.settle); err != nil {
 		return nil, err
 	}
-	return s.liveLocks(ctx, s.db, projectPath) // "" = every project
+	return s.liveLocks(s.reading(ctx), projectPath) // "" = every project
 }
 
 // CheckFile returns the reservation held by another agent that covers file,
@@ -456,7 +465,7 @@ func (s *Store) CheckFile(ctx context.Context, agent, file string) (*Lock, error
 	if err := s.tx(ctx, s.settle); err != nil {
 		return nil, err
 	}
-	live, err := s.liveLocks(ctx, s.db, me.ProjectPath)
+	live, err := s.liveLocks(s.reading(ctx), me.ProjectPath)
 	if err != nil {
 		return nil, err
 	}

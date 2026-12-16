@@ -34,7 +34,7 @@ const idleGrantTTL = 10 * time.Minute
 
 // enqueue adds (or refreshes) a's place for pattern and tells the holders
 // once. It runs inside the Reserve transaction.
-func (s *Store) enqueue(tx *sql.Tx, now int64, a Agent, pattern, reason string, taskID int64, ttl time.Duration, holders []Lock) (Waiter, error) {
+func (s *Store) enqueue(tx Tx, now int64, a Agent, pattern, reason string, taskID int64, ttl time.Duration, holders []Lock) (Waiter, error) {
 	last := minutes(s.lim().QueueMinutes)
 	if last == 0 {
 		last = maxLimit * time.Minute // while the agent is online: the queue drops the rest
@@ -104,7 +104,7 @@ const queueOrder = ` ORDER BY COALESCE(t.priority, 2), w.id`
 
 // queued lists live queue places in a project in queue order, except those
 // of agent exceptID.
-func (s *Store) queued(tx *sql.Tx, projectPath, exceptID string) ([]Waiter, error) {
+func (s *Store) queued(tx Tx, projectPath, exceptID string) ([]Waiter, error) {
 	rows, err := tx.Query(`SELECT w.id,w.pattern,w.agent_id,a.name,w.reason,w.expires_at FROM waiters w JOIN agents a ON a.id=w.agent_id`+ownerRank+`
 		WHERE w.project_path=? AND w.expires_at>? AND a.online=1 AND w.agent_id<>?`+queueOrder, projectPath, s.ms(), exceptID)
 	if err != nil {
@@ -126,7 +126,7 @@ func (s *Store) queued(tx *sql.Tx, projectPath, exceptID string) ([]Waiter, erro
 // and holder, so queueing and leaving in a loop can't spam a holder.
 const noticeEvery = 10 * time.Minute
 
-func recentlyTold(tx *sql.Tx, now int64, holderID, waiter, pattern string) bool {
+func recentlyTold(tx Tx, now int64, holderID, waiter, pattern string) bool {
 	var n int
 	err := tx.QueryRow(`SELECT count(*) FROM messages m JOIN receipts r ON r.message_id=m.id
 		WHERE m.sender_id=? AND r.agent_id=? AND m.subject=? AND m.created_at>? AND instr(m.body, ?)=1`,
@@ -138,7 +138,7 @@ func recentlyTold(tx *sql.Tx, now int64, holderID, waiter, pattern string) bool 
 // the reservations of agents idle too long and those gone unused (two terms,
 // each the user's to turn off), then hand released or expired reservations
 // to whoever waits for them.
-func (s *Store) settle(tx *sql.Tx) error {
+func (s *Store) settle(tx Tx) error {
 	if err := s.reap(tx); err != nil {
 		return err
 	}
@@ -154,7 +154,7 @@ func (s *Store) settle(tx *sql.Tx) error {
 // promote grants queued reservations that no longer collide, in queue order
 // (the owner's priority, then first come): a waiter never jumps one ahead
 // of it on the same files.
-func (s *Store) promote(tx *sql.Tx) error {
+func (s *Store) promote(tx Tx) error {
 	now := s.ms()
 	if _, err := tx.Exec(`DELETE FROM waiters WHERE expires_at<=? OR agent_id NOT IN (SELECT id FROM agents WHERE online=1)`, now); err != nil {
 		return err
@@ -187,7 +187,7 @@ func (s *Store) promote(tx *sql.Tx) error {
 	for _, q := range list {
 		locks, ok := live[q.ProjectPath]
 		if !ok {
-			if locks, err = s.liveLocks(context.Background(), tx, q.ProjectPath); err != nil {
+			if locks, err = s.liveLocks(tx, q.ProjectPath); err != nil {
 				return err
 			}
 			live[q.ProjectPath] = locks

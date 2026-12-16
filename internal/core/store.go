@@ -15,13 +15,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	_ "modernc.org/sqlite"
 )
 
 // schemaVersion is raised with every addition to migrate.go: a database
 // marked with the current version is not migrated again on open.
-const schemaVersion = 9
+const schemaVersion = 10
 
 func atoi(s string) int {
 	n := 0
@@ -225,18 +226,6 @@ func (o Options) clock() func() time.Time {
 
 func (s *Store) ms() int64 { return s.now().UnixMilli() }
 
-func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	if err := fn(tx); err != nil {
-		tx.Rollback()
-		return err
-	}
-	return tx.Commit()
-}
-
 var idEnc = base32.NewEncoding("abcdefghijkmnpqrstuvwxyz23456789").WithPadding(base32.NoPadding)
 
 func newID() string {
@@ -254,7 +243,7 @@ func oneLine(s string, n int) string {
 		switch {
 		case r == '\n' || r == '\r' || r == '\t':
 			b.WriteRune(' ')
-		case r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == 0x2028 || r == 0x2029:
+		case isControl(r) || isHidden(r):
 		default:
 			b.WriteRune(r)
 		}
@@ -264,6 +253,53 @@ func oneLine(s string, n int) string {
 
 func isControl(r rune) bool {
 	return r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == 0x2028 || r == 0x2029
+}
+
+// isHidden reports characters that show nothing or reorder what is shown
+// (direction overrides, zero-width, variation selectors, tags): a short
+// field has no use for them and they can carry text only a model reads.
+func isHidden(r rune) bool {
+	switch {
+	case unicode.Is(unicode.Cf, r), isTag(r), r >= 0xFE00 && r <= 0xFE0F, r >= 0xE0100 && r <= 0xE01EF:
+		return true
+	case r == 0x115F, r == 0x1160, r == 0x3164, r == 0xFFA0: // Hangul fillers
+		return true
+	}
+	return false
+}
+
+// isTag reports the Unicode tag block: an invisible copy of ASCII.
+func isTag(r rune) bool { return r >= 0xE0000 && r <= 0xE007F }
+
+// cleanBody drops from a long text what no reader can see in it, and NUL
+// (which Postgres can't store). Emoji and some scripts are built with
+// joiners and presentation selectors, so those stay where they can mean
+// something: one at a time, after a character that shows. A run of them is
+// a channel only a model reads.
+func cleanBody(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	var prev rune
+	for _, r := range s {
+		shown := !unicode.IsSpace(prev) && !isControl(prev) && !isHidden(prev)
+		switch {
+		case r == 0:
+			continue
+		case r == 0xFE0E || r == 0xFE0F || r == 0x200C: // presentation, non-joiner
+			if !shown {
+				continue
+			}
+		case r == 0x200D: // joiner: "heart + selector + joiner + person" is one emoji
+			if !shown && prev != 0xFE0F {
+				continue
+			}
+		case isHidden(r):
+			continue
+		}
+		b.WriteRune(r)
+		prev = r
+	}
+	return b.String()
 }
 
 // hasControl reports line breaks or other control characters (spaces, even
@@ -316,13 +352,19 @@ func clip(s string, n int) string {
 }
 
 // event appends to the activity feed (best effort, inside the caller's tx).
-func event(tx *sql.Tx, ts int64, a *Agent, kind, summary string) {
-	var id, name, project string
+// Only local features use it: on Postgres a swallowed error voids the whole
+// transaction, so the shared rules return Emit's.
+func event(tx Tx, ts int64, a *Agent, kind, summary string) {
+	_, _ = tx.Emit(feedLine(ts, a, kind, summary))
+}
+
+// feedLine is a line of the local feed about agent a (nil: the hub itself).
+func feedLine(ts int64, a *Agent, kind, summary string) Event {
+	e := Event{TS: ts, Kind: kind, Summary: summary}
 	if a != nil {
-		id, name, project = a.ID, a.Name, a.Project
+		e.AgentID, e.Agent, e.Project, e.Space = a.ID, a.Name, a.Project, a.ProjectPath
 	}
-	_, _ = tx.Exec(`INSERT INTO events(ts,agent_id,agent_name,project,kind,summary) VALUES(?,?,?,?,?,?)`,
-		ts, id, name, oneLine(project, 120), oneLine(kind, 20), oneLine(summary, 300))
+	return e
 }
 
 // Retention is how long feed events, read mail and offline agents are kept.

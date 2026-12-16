@@ -342,5 +342,24 @@ var ToolNames = []string{
 	"reserve_files", "release_files", "list_reservations", "activity_feed", "handover",
 }
 
+// ToolHint is how to name one of our tools to a model in a harness. Claude
+// Code has a SendMessage and a ListAgents of its own, for Claude sessions
+// only, and keeps ours out of sight until asked for by their full name: told
+// just "send_message", a model takes the wrong one and gives up.
+func ToolHint(harness, tool string) string {
+	if harness == "claude-code" {
+		return "mcp__" + Server + "__" + tool
+	}
+	return "the " + Server + " " + tool + " tool"
+}
+
+// Mixup warns a model about the tools it may take for ours ("" if none).
+func Mixup(harness string) string {
+	if harness == "claude-code" {
+		return "The bus tools are mcp__" + Server + "__*. The built-in SendMessage and ListAgents don't reach it."
+	}
+	return ""
+}
+
 //go:embed opencode_plugin.js
 var opencodePlugin string

@@ -17,11 +17,11 @@ const handoverQuiet = 2 * time.Minute
 
 // setAka records a's current name among its earlier names before it changes
 // to next (so messages to the old name still reach it).
-func setAka(tx *sql.Tx, a Agent, next string) error {
+func setAka(tx Tx, a Agent, next string) error {
 	return addAka(tx, a.ID, next, append([]string{a.Name}, a.Aka...))
 }
 
-func addAka(tx *sql.Tx, id, current string, names []string) error {
+func addAka(tx Tx, id, current string, names []string) error {
 	var keep []string
 	seen := map[string]bool{strings.ToLower(current): true}
 	for _, n := range names {
@@ -84,7 +84,7 @@ func (s *Store) ContinueAs(ctx context.Context, me, ref string) (Agent, error) {
 		}
 	}
 	var out Agent
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.tx(ctx, func(tx Tx) error {
 		now := s.ms()
 		var online int
 		if err := tx.QueryRow(`SELECT online FROM agents WHERE id=?`, old.ID).Scan(&online); err != nil || online == 1 {

@@ -209,3 +209,25 @@ func itoa(i int) string {
 	}
 	return itoa(i/10) + string(rune('0'+i%10))
 }
+
+// Claude Code has a SendMessage and a ListAgents of its own. A model told
+// just "send_message" took that one, was refused, and gave up (seen live).
+func TestClaudeIsToldWhichToolsAreTheBus(t *testing.T) {
+	e := setup(t)
+	said := func(out map[string]any) string {
+		return out["hookSpecificOutput"].(map[string]any)["additionalContext"].(string)
+	}
+	_, out := e.as("100", "claude-code", "SessionStart", map[string]any{"session_id": "c1"})
+	if s := said(out); !strings.Contains(s, "mcp__ainterlinked__*") || !strings.Contains(s, "built-in SendMessage") {
+		t.Errorf("briefing: %s", s)
+	}
+	_, out = e.as("200", "codex", "SessionStart", map[string]any{"session_id": "x1"})
+	if s := said(out); strings.Contains(s, "mcp__") || strings.Contains(s, "SendMessage") {
+		t.Errorf("codex has no such tools: %s", s)
+	}
+	e.send("200", "100", "hola")
+	_, out = e.as("100", "claude-code", "PostToolUse", map[string]any{"tool_name": "Bash"})
+	if s := said(out); !strings.Contains(s, "Reply with mcp__ainterlinked__send_message") {
+		t.Errorf("mail: %s", s)
+	}
+}

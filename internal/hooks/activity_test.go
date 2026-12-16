@@ -10,7 +10,7 @@ import (
 // an argument. Cases include every leak found in review.
 func TestActivityFromToolNamesOnlyTheProgram(t *testing.T) {
 	cases := []struct{ cmd, want string }{
-		{`ssh prise-dev 'docker exec prise-mcp-video-1 pip list'`, "Bash: ssh"},
+		{`ssh acme-dev 'docker exec acme-mcp-video-1 pip list'`, "Bash: ssh"},
 		{`cd "C:/Users/x/proj" && grep -rn TODO src | head -5`, "Bash: grep"},
 		{`curl -H "Authorization: Bearer sk-abc123456789" https://api.example.com`, "Bash: curl"},
 		{`OPENAI_API_KEY=sk-live-999 python run.py`, "Bash: python"},
@@ -18,46 +18,46 @@ func TestActivityFromToolNamesOnlyTheProgram(t *testing.T) {
 		{`go test ./... 2>&1 | tail`, "Bash: go test"},
 		{`/usr/local/bin/node scripts/e2e.mjs`, "Bash: node"},
 		{`C:\tools\rg.exe pattern`, "Bash: rg"},
-		{`yarn prise-dev`, "Bash: yarn"},
+		{`yarn acme-dev`, "Bash: yarn"},
 		{`npm run build`, "Bash: npm run"},
 		// line continuations (bash \ and PowerShell `)
 		{"gh secret set API_KEY --body \\\n  sk-live-abc123def456", "Bash: gh"},
-		{"ssh \\\n  prise-dev 'uptime'", "Bash: ssh"},
-		{"docker run --rm \\\n  -e OPENAI_API_KEY=sk-live-abc123 \\\n  prise-dev-image", "Bash: docker run"},
-		{"Copy-Item `\n  prise-secrets.txt `\n  C:\\dest", "Bash: Copy-Item"},
-		{"cd \\\n  prise-dev && ls", "Bash: ls"},
+		{"ssh \\\n  acme-dev 'uptime'", "Bash: ssh"},
+		{"docker run --rm \\\n  -e OPENAI_API_KEY=sk-live-abc123 \\\n  acme-dev-image", "Bash: docker run"},
+		{"Copy-Item `\n  acme-secrets.txt `\n  C:\\dest", "Bash: Copy-Item"},
+		{"cd \\\n  acme-dev && ls", "Bash: ls"},
 		// heredocs and here-strings
-		{"cat <<'EOF' | psql\nprise-dev hunter2\nEOF", "Bash: cat"},
-		{"cat > f <<EOF && echo done\nprise-dev hunter2\nEOF", "Bash: cat"},
-		{"cat<<EOF\nprise-dev secret\nEOF", "Bash: cat"},
-		{"python - <<'EOF'\nsecret = 'x'\nprise_dev()\nEOF\nls", "Bash: python"},
-		{"$b = @'\nit's prise-dev\nhunter2\n'@", "Bash"},
+		{"cat <<'EOF' | psql\nacme-dev hunter2\nEOF", "Bash: cat"},
+		{"cat > f <<EOF && echo done\nacme-dev hunter2\nEOF", "Bash: cat"},
+		{"cat<<EOF\nacme-dev secret\nEOF", "Bash: cat"},
+		{"python - <<'EOF'\nsecret = 'x'\nacme_dev()\nEOF\nls", "Bash: python"},
+		{"$b = @'\nit's acme-dev\nhunter2\n'@", "Bash"},
 		// escapes, comments
 		{`DB_PASS=abc\ hunter2 psql -h db`, "Bash: psql"},
-		{`echo $'it\'s; prise-dev x'`, "Bash: echo"},
-		{`echo a\;prise-dev`, "Bash: echo"},
-		{`ls # deploy to prise-dev; then hunter2`, "Bash: ls"},
+		{`echo $'it\'s; acme-dev x'`, "Bash: echo"},
+		{`echo a\;acme-dev`, "Bash: echo"},
+		{`ls # deploy to acme-dev; then hunter2`, "Bash: ls"},
 		// wrappers and directory changes
-		{`cd prise-dev && ls`, "Bash: ls"},
-		{`pushd prise-secret-repo; ls`, "Bash: ls"},
+		{`cd acme-dev && ls`, "Bash: ls"},
+		{`pushd acme-secret-repo; ls`, "Bash: ls"},
 		{`cd My\ Projects && ls`, "Bash: ls"},
-		{`sudo -u prise-admin systemctl restart x`, "Bash: sudo"},
+		{`sudo -u acme-admin systemctl restart x`, "Bash: sudo"},
 		// PowerShell
-		{`$env:TOKEN='sk-1abcdefgh'; & 'C:\path\tool.exe' --key prise`, "Bash: tool"},
+		{`$env:TOKEN='sk-1abcdefgh'; & 'C:\path\tool.exe' --key acme`, "Bash: tool"},
 		// redirect targets and quoted words are never the program
-		{`> prise-secret.log echo hi`, "Bash: echo"},
-		{`2>prise.err <prise.in sort`, "Bash: sort"},
+		{`> acme-secret.log echo hi`, "Bash: echo"},
+		{`2>acme.err <acme.in sort`, "Bash: sort"},
 		{`'hunter2' --flag`, "Bash"},
-		{`"prise-host"`, "Bash"},
+		{`"acme-host"`, "Bash"},
 		{`"C:/Program Files/nodejs/node.exe" x.js`, "Bash: node"},
-		{`'/opt/prise tools/run.sh' --go`, "Bash: run"},
+		{`'/opt/acme tools/run.sh' --go`, "Bash: run"},
 	}
 	for _, c := range cases {
 		got := activityFromTool(Input{ToolName: "Bash", ToolInput: map[string]any{"command": c.cmd}}, "")
 		if got != c.want {
 			t.Errorf("%q\n got %q\nwant %q", c.cmd, got, c.want)
 		}
-		for _, leak := range []string{"sk-", "Bearer", "secret", "prise", "hunter2", "999", "Projects"} {
+		for _, leak := range []string{"sk-", "Bearer", "secret", "acme", "hunter2", "999", "Projects"} {
 			if strings.Contains(got, leak) {
 				t.Errorf("%q leaked %q in %q", c.cmd, leak, got)
 			}

@@ -41,7 +41,7 @@ func (s *Store) MarkTurn(ctx context.Context, r TurnReq) (int, error) {
 		return 0, err
 	}
 	var n int
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	err := s.tx(ctx, func(tx Tx) error {
 		if n = heldIn(tx, r.Agent); n == 0 || !r.Woken {
 			n++
 		}
@@ -66,7 +66,7 @@ func (s *Store) PeerHeld(ctx context.Context, agent string) (int, error) {
 	return n, err
 }
 
-func heldIn(tx *sql.Tx, agent string) int {
+func heldIn(tx Tx, agent string) int {
 	var v string
 	if tx.QueryRow(`SELECT value FROM meta WHERE key=?`, turnKey(agent)).Scan(&v) != nil {
 		return 0

@@ -2,9 +2,9 @@ package core
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -54,16 +54,6 @@ type SendReq struct {
 	Urgent  bool   `json:"urgent,omitempty"`
 }
 
-const msgCols = `id,thread_id,reply_to,sender_id,sender_name,target,subject,body,urgent,created_at`
-
-func scanMsg(r scanner) (Message, error) {
-	var m Message
-	var urgent int
-	err := r.Scan(&m.ID, &m.ThreadID, &m.ReplyTo, &m.FromID, &m.From, &m.Target, &m.Subject, &m.Body, &urgent, &m.CreatedAt)
-	m.Urgent = urgent == 1
-	return m, err
-}
-
 // MaxBody caps message size so one agent can't flood another's context.
 const MaxBody = 16000
 
@@ -72,11 +62,9 @@ const MaxBody = 16000
 // follows the recipient's broadcast/topic preference (urgent too, unless the
 // human sent it). A broadcast spends one of the sender's BroadcastBurst.
 func (s *Store) Send(ctx context.Context, r SendReq) (Message, error) {
-	if strings.TrimSpace(r.Body) == "" {
-		return Message{}, errors.New("body is required")
-	}
-	if len(r.Body) > MaxBody {
-		return Message{}, fmt.Errorf("body too long (%d > %d bytes); put big content in a file and send its path", len(r.Body), MaxBody)
+	var err error
+	if r.Body, err = CheckBody(r.Body); err != nil {
+		return Message{}, err
 	}
 	sender, err := s.Get(ctx, r.From)
 	if err != nil {
@@ -84,9 +72,8 @@ func (s *Store) Send(ctx context.Context, r SendReq) (Message, error) {
 	}
 	var parent Message
 	if r.ReplyTo > 0 {
-		parent, err = scanMsg(s.db.QueryRowContext(ctx, `SELECT `+msgCols+` FROM messages WHERE id=?`, r.ReplyTo))
-		if err != nil {
-			return Message{}, fmt.Errorf("reply_to: no message #%d", r.ReplyTo)
+		if parent, err = ParentOf(s.reading(ctx), sender.ID, r.ReplyTo, isHuman(sender)); err != nil {
+			return Message{}, fmt.Errorf("reply_to #%d: %w", r.ReplyTo, err)
 		}
 	}
 	display := r.To
@@ -110,32 +97,21 @@ func (s *Store) Send(ctx context.Context, r SendReq) (Message, error) {
 		display = recips[0].Name // addressed by id (hub notices, task updates): show the name
 	}
 	var out Message
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.tx(ctx, func(tx Tx) error {
 		now := s.ms()
 		if isBroadcast(r.To, sender) && !isHuman(sender) {
 			if err := s.lim().spendBroadcast(tx, now, sender); err != nil {
 				return err
 			}
 		}
-		res, err := tx.Exec(`INSERT INTO messages(thread_id,reply_to,sender_id,sender_name,target,subject,body,urgent,created_at) VALUES(?,?,?,?,?,?,?,?,?)`,
-			parent.ThreadID, r.ReplyTo, sender.ID, sender.Name, oneLine(display, 200), oneLine(r.Subject, 200), r.Body, b2i(r.Urgent), now)
-		if err != nil {
+		var err error
+		if out, err = PutMessage(tx, Message{ThreadID: parent.ThreadID, ReplyTo: r.ReplyTo, FromID: sender.ID, From: sender.Name, Target: display,
+			Subject: r.Subject, Body: r.Body, Urgent: r.Urgent, CreatedAt: now}, sender.ProjectPath); err != nil {
 			return err
 		}
-		id, _ := res.LastInsertId()
-		thread := parent.ThreadID
-		if thread == 0 {
-			thread = id
-			if _, err := tx.Exec(`UPDATE messages SET thread_id=? WHERE id=?`, id, id); err != nil {
-				return err
-			}
-		}
-		out = Message{ID: id, ThreadID: thread, ReplyTo: r.ReplyTo, FromID: sender.ID, From: sender.Name, Target: display,
-			Subject: r.Subject, Body: r.Body, Urgent: r.Urgent, CreatedAt: now}
+		to := make([]Delivery, 0, len(recips))
 		for _, rc := range recips {
-			if _, err := tx.Exec(`INSERT OR IGNORE INTO receipts(message_id,agent_id,mode,direct) VALUES(?,?,?,?)`, id, rc.ID, rc.mode, b2i(rc.direct)); err != nil {
-				return err
-			}
+			to = append(to, Delivery{Box: rc.ID, Mode: rc.mode, Direct: rc.direct})
 			if rc.mode == ModeBrief {
 				out.Briefed = append(out.Briefed, rc.Name)
 			} else {
@@ -145,15 +121,20 @@ func (s *Store) Send(ctx context.Context, r SendReq) (Message, error) {
 				}
 			}
 		}
-		_, _ = tx.Exec(`UPDATE agents SET last_seen=? WHERE id=?`, now, sender.ID)
+		if err := Deliver(tx, out.ID, sender.ProjectPath, to); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE agents SET last_seen=? WHERE id=?`, now, sender.ID); err != nil {
+			return err
+		}
 		// The feed is readable by every agent and device: who wrote to whom
 		// and the subject, never the body.
 		line := fmt.Sprintf("%s → %s", sender.Name, feedTarget(display, len(recips)))
 		if r.Subject != "" {
 			line += ": " + clip(oneLine(r.Subject, 200), 120)
 		}
-		event(tx, now, &sender, "message", line)
-		return nil
+		_, err = tx.Emit(feedLine(now, &sender, "message", line))
+		return err
 	})
 	return out, err
 }
@@ -334,21 +315,18 @@ func (s *Store) subscribers(ctx context.Context, projectPath, topic string) ([]r
 
 // notice queues a hub-generated message for one agent, inside the caller's
 // tx. It is addressed to that agent, so it counts as direct mail.
-func notice(tx *sql.Tx, now int64, to Agent, subject, body string) {
+func notice(tx Tx, now int64, to Agent, subject, body string) {
 	noticeAs(tx, now, to, subject, body, 1)
 }
 
 // noticeAs is notice with the receipt's direct flag given: 0 for news that
 // waits for the agent's next turn and never holds or wakes a session.
-func noticeAs(tx *sql.Tx, now int64, to Agent, subject, body string, direct int) {
-	res, err := tx.Exec(`INSERT INTO messages(thread_id,reply_to,sender_id,sender_name,target,subject,body,urgent,created_at) VALUES(0,0,?,?,?,?,?,0,?)`,
-		SystemSender, SystemSender, to.Name, oneLine(subject, 200), body, now)
+func noticeAs(tx Tx, now int64, to Agent, subject, body string, direct int) {
+	m, err := PutMessage(tx, Message{FromID: SystemSender, From: SystemSender, Target: to.Name, Subject: subject, Body: body, CreatedAt: now}, to.ProjectPath)
 	if err != nil {
 		return
 	}
-	id, _ := res.LastInsertId()
-	_, _ = tx.Exec(`UPDATE messages SET thread_id=? WHERE id=?`, id, id)
-	_, _ = tx.Exec(`INSERT OR IGNORE INTO receipts(message_id,agent_id,mode,direct) VALUES(?,?,?,?)`, id, to.ID, ModeFull, direct)
+	_ = Deliver(tx, m.ID, to.ProjectPath, []Delivery{{Box: to.ID, Mode: ModeFull, Direct: direct == 1}})
 }
 
 // InboxReq reads an agent's messages.
@@ -425,7 +403,7 @@ func (s *Store) Inbox(ctx context.Context, r InboxReq) ([]Message, error) {
 		r.Limit = 20
 	}
 	staleCut := s.briefCut()
-	query := `SELECT m.` + strings.ReplaceAll(msgCols, ",", ",m.") + `,r.mode FROM receipts r JOIN messages m ON m.id=r.message_id WHERE r.agent_id=?`
+	query := `SELECT ` + msgCols + `,r.mode FROM receipts r JOIN messages m ON m.id=r.message_id WHERE r.agent_id=?`
 	args := []any{r.Agent}
 	if !r.All {
 		query += ` AND r.read_at=0` + unreadFilter
@@ -449,22 +427,20 @@ func (s *Store) Inbox(ctx context.Context, r InboxReq) ([]Message, error) {
 		query += ` ORDER BY m.urgent DESC, r.mode='brief', m.id ASC LIMIT ?`
 	}
 	args = append(args, r.Limit)
-	read := func(q interface {
-		QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-	}) ([]Message, error) {
-		rows, err := q.QueryContext(ctx, query, args...)
+	read := func(q Querier) ([]Message, error) {
+		rows, err := q.Query(query, args...)
 		if err != nil {
 			return nil, err
 		}
 		defer rows.Close()
 		var out []Message
 		for rows.Next() {
-			var m Message
-			var urgent int
-			if err := rows.Scan(&m.ID, &m.ThreadID, &m.ReplyTo, &m.FromID, &m.From, &m.Target, &m.Subject, &m.Body, &urgent, &m.CreatedAt, &m.Mode); err != nil {
+			var mode string
+			m, err := scanMsg(rows, &mode)
+			if err != nil {
 				return nil, err
 			}
-			m.Urgent = urgent == 1
+			m.Mode = mode
 			out = append(out, m)
 		}
 		return out, rows.Err()
@@ -486,14 +462,14 @@ func (s *Store) Inbox(ctx context.Context, r InboxReq) ([]Message, error) {
 	var out []Message
 	var err error
 	if r.Peek {
-		out, err = read(s.db)
+		out, err = read(s.reading(ctx))
 		out = within(out)
 	} else {
 		// Select and mark in one immediate (write-locked) transaction, and
 		// return only rows this call actually claimed: concurrent readers
 		// (parallel tool hooks, wait_for_messages, the channel push) never
 		// get the same message twice.
-		err = s.tx(ctx, func(tx *sql.Tx) error {
+		err = s.tx(ctx, func(tx Tx) error {
 			now := s.ms()
 			if !r.All {
 				// Stale briefs are dropped here, so they stop counting as unread.
@@ -507,12 +483,16 @@ func (s *Store) Inbox(ctx context.Context, r InboxReq) ([]Message, error) {
 				return err
 			}
 			got = within(got)
+			ids := make([]int64, 0, len(got))
 			for _, m := range got {
-				res, err := tx.Exec(`UPDATE receipts SET read_at=? WHERE message_id=? AND agent_id=? AND read_at=0`, now, m.ID, r.Agent)
-				if err != nil {
-					return err
-				}
-				if n, _ := res.RowsAffected(); n == 1 || r.All {
+				ids = append(ids, m.ID)
+			}
+			claimed, err := Confirm(tx, r.Agent, ids, now)
+			if err != nil {
+				return err
+			}
+			for _, m := range got {
+				if r.All || slices.Contains(claimed, m.ID) {
 					out = append(out, m)
 				}
 			}
@@ -577,41 +557,23 @@ func (s *Store) Wait(ctx context.Context, agent string, timeout time.Duration) (
 	}
 }
 
-// inThread reports whether agent wrote or received a message of thread.
-func (s *Store) inThread(ctx context.Context, thread int64, agent string) bool {
-	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM messages m LEFT JOIN receipts r ON r.message_id=m.id
-		WHERE m.thread_id=? AND (m.sender_id=? OR r.agent_id=?)`, thread, agent, agent).Scan(&n)
-	return err == nil && n > 0
-}
-
-// Thread returns every message in a thread, oldest first. Only participants
-// (sender or recipient of some message in it) may read it.
+// Thread returns the messages of a thread that agent wrote or received,
+// oldest first; the human reads all of it. id is one of those messages, or
+// the thread's own number.
 func (s *Store) Thread(ctx context.Context, agent string, id int64) ([]Message, error) {
-	var thread int64
-	if err := s.db.QueryRowContext(ctx, `SELECT thread_id FROM messages WHERE id=?`, id).Scan(&thread); err != nil {
-		return nil, fmt.Errorf("no message #%d", id)
-	}
-	if agent != "" && !s.inThread(ctx, thread, agent) {
-		return nil, fmt.Errorf("you are not part of thread #%d", thread)
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+msgCols+` FROM messages WHERE thread_id=? ORDER BY id`, thread)
+	me, err := s.Get(ctx, agent)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []Message
-	for rows.Next() {
-		m, err := scanMsg(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, m)
+	out, err := ReadThread(s.reading(ctx), me.ID, id, 0, 0, isHuman(me))
+	if err != nil {
+		return nil, fmt.Errorf("#%d: %w", id, err)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
-// ThreadSummary is one conversation an agent took part in.
+// ThreadSummary is one conversation an agent took part in, as that agent
+// sees it: the count, the last message and the subject are of its own.
 type ThreadSummary struct {
 	ThreadID int64   `json:"thread_id"`
 	Subject  string  `json:"subject,omitempty"`
@@ -623,42 +585,7 @@ type ThreadSummary struct {
 // full-delivery recipient), newest first, so work can be picked up again
 // after a restart or a switch of IDE, provider or account.
 func (s *Store) Threads(ctx context.Context, agent string, limit int) ([]ThreadSummary, error) {
-	if limit <= 0 || limit > 100 {
-		limit = 15
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT m.thread_id, count(*), max(m.id) FROM messages m
-		WHERE m.thread_id IN (
-		  SELECT thread_id FROM messages WHERE sender_id=?
-		  UNION SELECT m2.thread_id FROM receipts r JOIN messages m2 ON m2.id=r.message_id WHERE r.agent_id=? AND r.mode='full')
-		GROUP BY m.thread_id ORDER BY max(m.id) DESC LIMIT ?`, agent, agent, limit)
-	if err != nil {
-		return nil, err
-	}
-	type row struct {
-		thread, last int64
-		n            int
-	}
-	var list []row
-	for rows.Next() {
-		var x row
-		if err := rows.Scan(&x.thread, &x.n, &x.last); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		list = append(list, x)
-	}
-	rows.Close()
-	out := make([]ThreadSummary, 0, len(list))
-	for _, x := range list {
-		last, err := scanMsg(s.db.QueryRowContext(ctx, `SELECT `+msgCols+` FROM messages WHERE id=?`, x.last))
-		if err != nil {
-			continue
-		}
-		var subj string
-		_ = s.db.QueryRowContext(ctx, `SELECT subject FROM messages WHERE id=?`, x.thread).Scan(&subj)
-		out = append(out, ThreadSummary{ThreadID: x.thread, Subject: subj, Count: x.n, Last: last})
-	}
-	return out, nil
+	return ListThreads(s.reading(ctx), agent, limit)
 }
 
 // RecentMessages returns the latest messages across the bus (dashboard/CLI).
@@ -666,18 +593,5 @@ func (s *Store) RecentMessages(ctx context.Context, limit int) ([]Message, error
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+msgCols+` FROM messages ORDER BY id DESC LIMIT ?`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Message
-	for rows.Next() {
-		m, err := scanMsg(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
+	return scanMsgs(s.db.QueryContext(ctx, `SELECT `+msgCols+` FROM messages m ORDER BY m.id DESC LIMIT ?`, limit))
 }

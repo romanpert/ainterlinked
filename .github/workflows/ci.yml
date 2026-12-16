@@ -54,3 +54,45 @@ jobs:
           "$IL" version
           "$PY" -m ainterlinked version
           AINTERLINKED_HOME="$RUNNER_TEMP/ilhome" "$IL" doctor || true
+
+  # The bus for many organizations, on the Postgres it needs. Without one its
+  # tests are skipped, so here a skip is a failure.
+  servicio:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { postgres: "17", python: "3.11" }
+          - { postgres: "18", python: "3.14" }
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install ./clients/python pytest "mcp>=1.10,<2"
+      - name: tests
+        env:
+          AINTERLINKED_TEST_PG: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
+        run: |
+          go test -race -v ./bus/... ./server ./store/... > out.txt 2>&1 || { cat out.txt; exit 1; }
+          if grep -E '^--- SKIP' out.txt | grep -v -e TestLoad -e TestClaudeCode; then exit 1; fi
+
+  # The container image starts, and as nobody in particular.
+  imagen:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t ainterlinked-server .
+      - run: docker run --rm ainterlinked-server roles | grep -q 'CREATE ROLE ainterlinked_app'
+      - run: docker run --rm -v estado:/datos ainterlinked-server clave /datos/prueba.semilla

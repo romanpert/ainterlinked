@@ -86,7 +86,7 @@ func scanAgent(r scanner) (Agent, error) {
 // agent online: after a crash its pid can be reused by an unrelated process.
 const anchorGrace = 12 * time.Hour
 
-func (s *Store) reap(tx *sql.Tx) error {
+func (s *Store) reap(tx Tx) error {
 	cut := s.ms() - s.stale.Milliseconds()
 	rows, err := tx.Query(`SELECT `+agentCols+` FROM agents WHERE online=1 AND last_seen < ?`, cut)
 	if err != nil {
@@ -154,7 +154,7 @@ func (s *Store) withoutLiveAnchors(stale []Agent) []Agent {
 // whose harness is gone (a restart, a resumed session) or is the caller's.
 // Never one still running as another process: a session id can be read, so
 // it alone isn't who you are.
-func (s *Store) resumable(tx *sql.Tx, r RegisterReq) (Agent, error) {
+func (s *Store) resumable(tx Tx, r RegisterReq) (Agent, error) {
 	rows, err := tx.Query(`SELECT `+agentCols+` FROM agents WHERE session_id=? AND (harness=? OR (?='copilot' AND harness IN ('copilot','copilot-cli','vscode')))
 		ORDER BY last_seen DESC LIMIT 8`, r.SessionID, r.Harness, family(r.Harness))
 	if err != nil {
@@ -235,7 +235,7 @@ func bestDelivery(a, b string) string {
 	return a
 }
 
-func (s *Store) nameFree(tx *sql.Tx, name, exceptID string) bool {
+func (s *Store) nameFree(tx Tx, name, exceptID string) bool {
 	var n int
 	_ = tx.QueryRow(`SELECT count(*) FROM agents WHERE online=1 AND lower(name)=lower(?) AND id<>?`, name, exceptID).Scan(&n)
 	return n == 0
@@ -252,7 +252,7 @@ const nameReuseWindow = 24 * time.Hour
 
 // nameRecent reports whether another agent used name (as its name or an
 // earlier one) recently, or still has unread mail under it.
-func (s *Store) nameRecent(tx *sql.Tx, name, exceptID string) bool {
+func (s *Store) nameRecent(tx Tx, name, exceptID string) bool {
 	var n int
 	err := tx.QueryRow(`SELECT count(*) FROM agents WHERE id<>? AND (lower(name)=lower(?) OR instr(','||lower(aka)||',', ','||lower(?)||',')>0)
 		AND (last_seen>? OR id IN (SELECT agent_id FROM receipts WHERE read_at=0))`,
@@ -261,7 +261,7 @@ func (s *Store) nameRecent(tx *sql.Tx, name, exceptID string) bool {
 }
 
 // pickName chooses a free name for agent exceptID.
-func (s *Store) pickName(tx *sql.Tx, want, harness, project, exceptID string) string {
+func (s *Store) pickName(tx Tx, want, harness, project, exceptID string) string {
 	base := sanitizeName(want)
 	if reservedNames[base] && harness != "human" {
 		base = ""
@@ -359,7 +359,7 @@ func (s *Store) Register(ctx context.Context, r RegisterReq) (Agent, error) {
 		return Agent{}, err
 	}
 	var out Agent
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.tx(ctx, func(tx Tx) error {
 		if err := s.reap(tx); err != nil {
 			return err
 		}
@@ -458,7 +458,7 @@ func (s *Store) SetStatus(ctx context.Context, r StatusReq) (Agent, error) {
 		}
 	}
 	var out Agent
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	err := s.tx(ctx, func(tx Tx) error {
 		a, err := scanAgent(tx.QueryRow(`SELECT `+agentCols+` FROM agents WHERE id=?`, r.ID))
 		if err != nil {
 			return fmt.Errorf("unknown agent %q", r.ID)
@@ -533,7 +533,7 @@ const departGrace = 30 * time.Second
 // then unless it has checked in again. Its process may still be running,
 // so the anchor check doesn't hold it.
 func (s *Store) Depart(ctx context.Context, id string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
+	return s.tx(ctx, func(tx Tx) error {
 		// Backdate last_seen so the ordinary reaper takes it after the grace.
 		seen := s.ms() - s.stale.Milliseconds() + departGrace.Milliseconds()
 		_, err := tx.Exec(`UPDATE agents SET state=?, state_since=?, last_seen=min(last_seen, ?) WHERE id=? AND online=1`, stateLeaving, s.ms(), seen, id)
@@ -543,7 +543,7 @@ func (s *Store) Depart(ctx context.Context, id string) error {
 
 // Leave marks an agent offline at once.
 func (s *Store) Leave(ctx context.Context, id string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
+	return s.tx(ctx, func(tx Tx) error {
 		a, err := scanAgent(tx.QueryRow(`SELECT `+agentCols+` FROM agents WHERE id=?`, id))
 		if err != nil || !a.Online {
 			return nil

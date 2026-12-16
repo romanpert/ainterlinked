@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"strconv"
@@ -190,7 +189,7 @@ func (s *Store) CreateTask(ctx context.Context, r TaskReq) (Task, error) {
 	}
 	board := s.boardFor(by, r.Board)
 	var out Task
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.tx(ctx, func(tx Tx) error {
 		for _, d := range r.DependsOn {
 			var n int // an archived task is a finished one: depending on it is fine
 			if err := tx.QueryRow(`SELECT (SELECT count(*) FROM tasks WHERE id=?)+(SELECT count(*) FROM archived_tasks WHERE id=?)`, d, d).Scan(&n); err != nil || n == 0 {
@@ -330,7 +329,7 @@ func (s *Store) decorate(ctx context.Context, out []Task) error {
 
 // depsPending reports whether a dependency is still open. One that is no
 // longer on a board was archived, which only closed tasks are: finished.
-func (s *Store) depsPending(ctx context.Context, tx *sql.Tx, deps []int64) bool {
+func (s *Store) depsPending(ctx context.Context, tx Tx, deps []int64) bool {
 	for _, d := range deps {
 		var st string
 		var err error
@@ -396,7 +395,7 @@ func (s *Store) UpdateTask(ctx context.Context, u TaskUpdate) (Task, error) {
 		return Task{}, err
 	}
 	var before, out Task
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.tx(ctx, func(tx Tx) error {
 		t, err := scanTask(tx.QueryRow(`SELECT `+taskCols+` FROM tasks WHERE id=?`, u.ID))
 		if err != nil {
 			return noTask(tx, u.ID)
@@ -484,7 +483,7 @@ func (s *Store) Claim(ctx context.Context, agent string, id int64) (Task, error)
 		return Task{}, err
 	}
 	var out Task
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.tx(ctx, func(tx Tx) error {
 		if err := s.abandon(tx); err != nil {
 			return err
 		}
@@ -545,7 +544,7 @@ func (s *Store) WantTask(ctx context.Context, agent string, id int64) (Task, err
 		return Task{}, err
 	}
 	var out Task
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.tx(ctx, func(tx Tx) error {
 		t, err := scanTask(tx.QueryRow(`SELECT `+taskCols+` FROM tasks WHERE id=?`, id))
 		if err != nil {
 			return noTask(tx, id)
@@ -578,7 +577,7 @@ func (s *Store) WantTask(ctx context.Context, agent string, id int64) (Task, err
 // abandon returns to todo the tasks in progress whose holder has been offline
 // for over AbandonAfter (or is gone), keeping their body and result, and
 // tells the holder for when it comes back.
-func (s *Store) abandon(tx *sql.Tx) error {
+func (s *Store) abandon(tx Tx) error {
 	if err := s.reap(tx); err != nil { // offline means what it means everywhere else
 		return err
 	}
