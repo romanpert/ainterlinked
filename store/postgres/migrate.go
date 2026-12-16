@@ -12,8 +12,14 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib" // the "pgx" driver
 )
 
-//go:embed schema_v1.sql
-var schemaV1 string
+var (
+	//go:embed settings.sql
+	settingsSQL string
+	//go:embed schema_v1.sql
+	schemaV1 string
+	//go:embed background.sql
+	backgroundSQL string
+)
 
 // migrations in order. Each one only adds, so the previous version of the
 // service keeps working while the new one starts. One that fills in data
@@ -34,7 +40,9 @@ GRANT CONNECT ON DATABASE ainterlinked TO ` + RoleOwner + `, ` + RoleApp + `, ` 
 `
 
 // Migrate brings the database to this version, as the owner. It can be run
-// again: what is in place stays, and grants and policies are set anew.
+// again: tables stay, and functions, grants and policies are set anew from
+// this program's own. It takes nothing it finds for good: with something in
+// the schema that isn't in the catalogue it stops.
 func Migrate(ctx context.Context, ownerDSN string) error {
 	db, err := sql.Open("pgx", ownerDSN)
 	if err != nil {
@@ -62,6 +70,7 @@ func Migrate(ctx context.Context, ownerDSN string) error {
 	for _, q := range []string{
 		`CREATE SCHEMA IF NOT EXISTS bus`,
 		`CREATE TABLE IF NOT EXISTS bus.migrations(version integer PRIMARY KEY, at timestamptz NOT NULL DEFAULT now())`,
+		settingsSQL,
 	} {
 		if _, err := tx.ExecContext(ctx, q); err != nil {
 			return err
@@ -79,6 +88,12 @@ func Migrate(ctx context.Context, ownerDSN string) error {
 			return err
 		}
 	}
+	if _, err := tx.ExecContext(ctx, backgroundSQL); err != nil {
+		return fmt.Errorf("background functions: %w", err)
+	}
+	if err := checkCatalogue(ctx, tx); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, accessSQL()); err != nil {
 		return fmt.Errorf("access: %w", err)
 	}
@@ -86,9 +101,6 @@ func Migrate(ctx context.Context, ownerDSN string) error {
 		return fmt.Errorf("canary: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO bus.service(base, epoch) VALUES($1,$2) ON CONFLICT DO NOTHING`, NewToken(), NewToken()); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `GRANT SELECT ON bus.migrations TO `+RoleApp+`, `+RoleAdmin); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE bus.service SET fingerprint = (`+fingerprintSQL+`)`); err != nil {

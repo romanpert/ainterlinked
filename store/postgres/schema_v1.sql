@@ -5,19 +5,6 @@
 -- exists in another. org_id, the author and the person are filled in by
 -- defaults from the transaction's settings, never by a statement.
 
-CREATE FUNCTION bus.org() RETURNS text LANGUAGE sql STABLE AS
-  $$ SELECT NULLIF(current_setting('il.org', true), '') $$;
-CREATE FUNCTION bus.me() RETURNS text LANGUAGE sql STABLE AS
-  $$ SELECT NULLIF(current_setting('il.me', true), '') $$;
-CREATE FUNCTION bus.run() RETURNS text LANGUAGE sql STABLE AS
-  $$ SELECT COALESCE(current_setting('il.run', true), '') $$;
-CREATE FUNCTION bus.person() RETURNS text LANGUAGE sql STABLE AS
-  $$ SELECT COALESCE(current_setting('il.person', true), '') $$;
-CREATE FUNCTION bus.my_posts() RETURNS text[] LANGUAGE sql STABLE AS
-  $$ SELECT ARRAY(SELECT jsonb_array_elements_text(COALESCE(NULLIF(current_setting('il.posts', true), ''), '[]')::jsonb)) $$;
-CREATE FUNCTION bus.my_spaces() RETURNS text[] LANGUAGE sql STABLE AS
-  $$ SELECT ARRAY(SELECT jsonb_array_elements_text(COALESCE(NULLIF(current_setting('il.spaces', true), ''), '[]')::jsonb)) $$;
-
 -- One row per organization. Its lock is what makes writes one at a time.
 CREATE TABLE bus.orgs(
   org_id text PRIMARY KEY CHECK (org_id <> ''),
@@ -262,13 +249,3 @@ CREATE TABLE bus.admin_log(
   by_person text NOT NULL,
   detail text NOT NULL DEFAULT ''
 );
-
--- Background work must know which organizations need it, and nothing more.
--- FORCE applies to the owner too: without its own policy on orgs (policies
--- in access.go) these would see none, and no erasure would ever finish.
-CREATE FUNCTION bus.due(now_ms bigint) RETURNS TABLE(org text) LANGUAGE sql STABLE SECURITY DEFINER
-  SET search_path = bus, pg_temp AS
-  $$ SELECT org_id FROM bus.orgs WHERE next_due <= now_ms AND org_id <> '@canario' ORDER BY next_due LIMIT 500 $$;
-CREATE FUNCTION bus.sequences() RETURNS TABLE(org text, seq bigint) LANGUAGE sql STABLE SECURITY DEFINER
-  SET search_path = bus, pg_temp AS
-  $$ SELECT org_id, seq_events FROM bus.orgs WHERE org_id <> '@canario' $$;

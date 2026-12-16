@@ -13,13 +13,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/romanpert/ainterlinked/internal/core"
-)
+	"github.com/jackc/pgx/v5/pgconn"
 
-// What a transaction can be refused for.
-var (
-	ErrNoOrg     = errors.New("no such organization")
-	ErrSuspended = errors.New("the organization is suspended")
+	"github.com/romanpert/ainterlinked/internal/core"
 )
 
 // Config says how to reach the database: one connection string per role.
@@ -116,7 +112,7 @@ func (d *DB) run(ctx context.Context, db *sql.DB, s core.Scope, o opts, fn func(
 	}
 	tx, err := begin(ctx, db, s, o)
 	if err != nil {
-		return err
+		return busy(err)
 	}
 	defer tx.Rollback() // a no-op once committed
 
@@ -133,17 +129,17 @@ func (d *DB) run(ctx context.Context, db *sql.DB, s core.Scope, o opts, fn func(
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		if !o.admin {
-			return ErrNoOrg
+			return core.ErrNoOrg
 		}
 	case err != nil:
-		return err
+		return busy(err)
 	case state != "active" && !o.admin:
-		return ErrSuspended
+		return core.ErrSuspended
 	}
 
 	t := &pgTx{ctx: ctx, tx: tx}
 	if err := fn(inner, t); err != nil {
-		return err
+		return busy(err)
 	}
 	// Fails too when a rule swallowed an error: Postgres had already given up
 	// on the transaction.
@@ -158,7 +154,7 @@ func (d *DB) run(ctx context.Context, db *sql.DB, s core.Scope, o opts, fn func(
 
 func begin(ctx context.Context, db *sql.DB, s core.Scope, o opts) (*sql.Tx, error) {
 	if s.Org == "" {
-		return nil, ErrNoOrg
+		return nil, core.ErrNoOrg
 	}
 	posts, err := json.Marshal(nonNil(s.Posts))
 	if err != nil {
@@ -186,6 +182,19 @@ func begin(ctx context.Context, db *sql.DB, s core.Scope, o opts) (*sql.Tx, erro
 		return nil, err
 	}
 	return tx, nil
+}
+
+// busy marks the errors that only mean "not now": a lock, a statement or a
+// transaction that took too long, a server without connections left.
+func busy(err error) error {
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) {
+		switch pg.Code {
+		case "55P03", "57014", "25P04", "25P03", "40001", "40P01", "53300":
+			return fmt.Errorf("%w: %w", core.ErrBusy, err)
+		}
+	}
+	return err
 }
 
 func nonNil(s []string) []string {

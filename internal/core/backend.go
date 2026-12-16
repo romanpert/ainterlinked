@@ -70,6 +70,14 @@ const (
 // would wait for itself, on Postgres for its own lock.
 var ErrNested = errors.New("a transaction is already open here; pass it along instead of opening another")
 
+// What a backend with many organizations can refuse a transaction for.
+var (
+	ErrNoOrg     = errors.New("no such organization")
+	ErrSuspended = errors.New("the organization is suspended")
+	// ErrBusy means the database didn't answer in time: worth trying again.
+	ErrBusy = errors.New("the database is busy")
+)
+
 type inTx struct{}
 
 // EnterTx marks ctx as inside a transaction, for backends to hand to fn. It

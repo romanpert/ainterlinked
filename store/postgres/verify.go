@@ -61,19 +61,20 @@ func (d *DB) Verify(ctx context.Context) error {
 		return err
 	}
 	if !same {
-		return errors.New("policies, grants or functions of schema bus aren't the ones the last migration left: look at what changed and run migrate")
+		return errors.New("policies, grants or functions of schema bus aren't the ones the last migration left: someone changed them by hand. Find out who and what before anything else")
 	}
 	return nil
 }
 
-// verifyRole checks who the connection really is, and every role it could
-// become.
+// verifyRole checks who the connection really is. It may be no other role:
+// each one it could become brings rights this service doesn't look at
+// (pg_read_all_data, administration from everyday…).
 func verifyRole(ctx context.Context, db *sql.DB, want string) error {
 	var user, bad string
 	err := db.QueryRowContext(ctx, `SELECT session_user::text, coalesce((
 		SELECT string_agg(r.rolname, ', ') FROM pg_roles r
 		WHERE pg_has_role(session_user, r.oid, 'MEMBER')
-		  AND (r.rolsuper OR r.rolbypassrls OR r.oid IN (
+		  AND (r.rolname <> session_user OR r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.oid IN (
 		    SELECT relowner FROM pg_class WHERE relnamespace = 'bus'::regnamespace
 		    UNION SELECT proowner FROM pg_proc WHERE pronamespace = 'bus'::regnamespace
 		    UNION SELECT nspowner FROM pg_namespace WHERE nspname = 'bus'))), '')`).Scan(&user, &bad)
@@ -84,7 +85,7 @@ func verifyRole(ctx context.Context, db *sql.DB, want string) error {
 		return fmt.Errorf("connected as %q, want %q", user, want)
 	}
 	if bad != "" {
-		return fmt.Errorf("role %s is or can become %s, which row security doesn't hold", user, bad)
+		return fmt.Errorf("role %s has, as itself or by becoming another, the rights of %s: row security doesn't hold it", user, bad)
 	}
 	return nil
 }
@@ -97,7 +98,7 @@ func verifyTables(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	defer rows.Close()
-	known := map[string]table{"migrations": {name: "migrations", global: "SELECT"}}
+	known := map[string]table{}
 	for _, t := range tables {
 		known[t.name] = t
 	}
@@ -125,6 +126,57 @@ func verifyTables(ctx context.Context, db *sql.DB) error {
 	if len(bad) > 0 {
 		slices.Sort(bad)
 		return errors.New("schema bus: " + strings.Join(bad, "; "))
+	}
+	return nil
+}
+
+// checkCatalogue stops a migration when the schema holds something it didn't
+// make: setting grants anew around it would bless it.
+func checkCatalogue(ctx context.Context, tx *sql.Tx) error {
+	var want []string
+	for _, t := range tables {
+		want = append(want, "table "+t.name)
+	}
+	for _, f := range append(slices.Clone(settings), definers...) {
+		want = append(want, "function "+f)
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT CASE WHEN relkind = 'r' THEN 'table ' ELSE 'relation ' END || relname ||
+		    CASE WHEN pg_get_userbyid(relowner) = current_user THEN '' ELSE ' of another owner' END
+		  FROM pg_class WHERE relnamespace = 'bus'::regnamespace AND relkind IN ('r','p','v','m','f')
+		UNION ALL SELECT 'function ' || proname || '(' || pg_get_function_identity_arguments(oid) || ')' ||
+		    CASE WHEN pg_get_userbyid(proowner) = current_user THEN '' ELSE ' of another owner' END
+		  FROM pg_proc WHERE pronamespace = 'bus'::regnamespace
+		UNION ALL SELECT 'trigger ' || t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+		  WHERE c.relnamespace = 'bus'::regnamespace AND NOT t.tgisinternal
+		UNION ALL SELECT 'rule ' || r.rulename FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class
+		  WHERE c.relnamespace = 'bus'::regnamespace`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var have, odd []string
+	for rows.Next() {
+		var x string
+		if err := rows.Scan(&x); err != nil {
+			return err
+		}
+		x = strings.Replace(x, "(now_ms bigint)", "(bigint)", 1)
+		have = append(have, x)
+		if !slices.Contains(want, x) {
+			odd = append(odd, x)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, w := range want {
+		if !slices.Contains(have, w) {
+			odd = append(odd, "no "+w)
+		}
+	}
+	if len(odd) > 0 {
+		slices.Sort(odd)
+		return errors.New("schema bus isn't this service's own: " + strings.Join(odd, "; "))
 	}
 	return nil
 }

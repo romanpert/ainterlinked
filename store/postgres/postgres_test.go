@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -175,6 +176,9 @@ func TestNobodyWritesAsSomeoneElse(t *testing.T) {
 		"the sender of its own message":          {w.ana, `UPDATE messages SET sender_name='director'`},
 		"when its mailbox joined":                {w.eva, `UPDATE posts SET joined_event=0`},
 		"emptying a table":                       {w.ana, `TRUNCATE receipts`},
+		"the audit trail in another's name":      {w.eva, `INSERT INTO audit(ts,iss,kind,person,method) VALUES(1,'x','agente','persona-ana','enviar')`},
+		"having been here from the start": {func() core.Scope { s := w.eva; s.Me, s.Posts = "eva2", []string{"eva2"}; return s }(),
+			`INSERT INTO posts(id,space,iss,kind,joined_event,joined_at) VALUES('eva2','asm:1','x','agente',0,0)`},
 	} {
 		err := w.Write(ctx, c.as, func(_ context.Context, tx core.Tx) error { _, err := tx.Exec(c.sql); return err })
 		if err == nil {
@@ -255,7 +259,7 @@ func TestAConnectionCarriesNothingToTheNextCaller(t *testing.T) {
 func TestSuspendedOrUnknownOrganizationsAreCut(t *testing.T) {
 	w := newWorld(t)
 	nothing := func(context.Context, core.Tx) error { return nil }
-	for org, want := range map[string]error{"nadie": postgres.ErrNoOrg, "": postgres.ErrNoOrg} {
+	for org, want := range map[string]error{"nadie": core.ErrNoOrg, "": core.ErrNoOrg} {
 		s := w.ana
 		s.Org = org
 		if err := w.Read(ctx, s, nothing); !errors.Is(err, want) {
@@ -269,10 +273,10 @@ func TestSuspendedOrUnknownOrganizationsAreCut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := w.Read(ctx, w.ana, nothing); !errors.Is(err, postgres.ErrSuspended) {
+	if err := w.Read(ctx, w.ana, nothing); !errors.Is(err, core.ErrSuspended) {
 		t.Errorf("reading: %v", err)
 	}
-	if err := w.Write(ctx, w.ana, nothing); !errors.Is(err, postgres.ErrSuspended) {
+	if err := w.Write(ctx, w.ana, nothing); !errors.Is(err, core.ErrSuspended) {
 		t.Errorf("writing: %v", err)
 	}
 	if err := w.Write(ctx, w.other, nothing); err != nil {
@@ -379,6 +383,66 @@ func TestVerifyRefusesADatabaseSomeoneOpened(t *testing.T) {
 				t.Log(err)
 			}
 		})
+	}
+}
+
+// Migrating again must not take what it finds for good.
+func TestMigrateUndoesOrRefusesWhatSomeoneAdded(t *testing.T) {
+	for name, c := range map[string]struct {
+		sql     string
+		refuses bool
+	}{
+		"a grant to a role of the host":     {`GRANT SELECT ON bus.messages TO pg_monitor`, false},
+		"a column grant to everyone":        {`GRANT SELECT (body) ON bus.messages TO PUBLIC`, false},
+		"a function reworded":               {`CREATE OR REPLACE FUNCTION bus.org() RETURNS text LANGUAGE sql STABLE AS $$ SELECT 'una'::text $$`, false},
+		"an open policy":                    {`CREATE POLICY soporte ON bus.messages USING (true)`, false},
+		"a table of someone's":              {`CREATE TABLE bus.copia(org_id text)`, true},
+		"a trigger":                         {`CREATE TRIGGER t BEFORE UPDATE ON bus.messages FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()`, true},
+		"a function that runs as its owner": {`CREATE FUNCTION bus.atajo() RETURNS bigint LANGUAGE sql SECURITY DEFINER AS 'SELECT count(*) FROM bus.messages'`, true},
+		"a table handed to another role":    {`ALTER TABLE bus.usage OWNER TO ainterlinked_app`, true},
+		"a view":                            {`CREATE VIEW bus.todo AS SELECT * FROM bus.messages`, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			d := pgtest.New(t, nil)
+			d.AsSuper(t, c.sql)
+			err := postgres.Migrate(ctx, d.OwnerDSN)
+			if c.refuses {
+				if err == nil {
+					t.Fatal("the migration took it for its own")
+				}
+				t.Log(err)
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := d.Verify(ctx); err != nil {
+				t.Fatal(err)
+			}
+			d.AsSuper(t, `DO $$ BEGIN
+				IF has_table_privilege('pg_monitor','bus.messages','SELECT') OR has_any_column_privilege('pg_monitor','bus.messages','SELECT') THEN RAISE 'still granted'; END IF;
+				IF EXISTS (SELECT 1 FROM pg_policies WHERE policyname='soporte') THEN RAISE 'still open'; END IF;
+			END $$`)
+			if err := d.Canary(ctx); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A role that can become another has rights nobody here looks at.
+func TestVerifyRefusesARoleThatCanBecomeAnother(t *testing.T) {
+	d := pgtest.New(t, nil)
+	d.AsSuper(t, `CREATE ROLE il_prueba_miembro LOGIN NOINHERIT IN ROLE pg_read_all_data`)
+	defer d.AsSuper(t, `DROP OWNED BY il_prueba_miembro`, `DROP ROLE il_prueba_miembro`)
+	d.AsSuper(t, `GRANT USAGE ON SCHEMA bus TO il_prueba_miembro`)
+	u, _ := url.Parse(d.AppDSN)
+	u.User = url.User("il_prueba_miembro")
+	if err := postgres.VerifyRole(ctx, u.String(), "il_prueba_miembro"); err == nil {
+		t.Fatal("it would serve with a role that can read everything")
+	} else {
+		t.Log(err)
 	}
 }
 

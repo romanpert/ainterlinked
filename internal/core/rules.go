@@ -184,6 +184,35 @@ func ListThreads(q Querier, box string, limit int) ([]ThreadSummary, error) {
 	return out, nil
 }
 
+// Unread lists a mailbox's messages, oldest first, without marking them:
+// those after number after, only the unread ones unless all is set.
+func Unread(q Querier, box string, after int64, all bool, limit int) ([]Message, error) {
+	rows, err := q.Query(`SELECT `+msgCols+`,r.mode FROM receipts r JOIN messages m ON m.id=r.message_id
+		WHERE r.agent_id=? AND m.id>? AND (?=1 OR r.read_at=0) ORDER BY m.id LIMIT ?`, box, after, b2i(all), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Message
+	for rows.Next() {
+		var mode string
+		m, err := scanMsg(rows, &mode)
+		if err != nil {
+			return nil, err
+		}
+		m.Mode = mode
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// CleanLine makes a short text someone else wrote a single line of at most n
+// characters, without anything invisible in it.
+func CleanLine(s string, n int) string { return oneLine(s, n) }
+
+// NormTopic is a topic's name as it is stored ("" when it has none).
+func NormTopic(t string) string { return normTopic(t) }
+
 // Confirm marks messages of a mailbox as read and returns the ones this call
 // marked. Numbers that aren't in the mailbox, or already read, are skipped.
 func Confirm(tx Tx, box string, ids []int64, now int64) ([]int64, error) {
