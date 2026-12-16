@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -167,7 +168,14 @@ func NormPattern(projectPath, p string) (string, error) {
 
 func isWindowsLike(p string) bool { return len(p) > 1 && p[1] == ':' || strings.Contains(p, `\`) }
 
-var globCache sync.Map // pattern -> *regexp.Regexp
+var (
+	globCache sync.Map // pattern -> *regexp.Regexp
+	globCount atomic.Int64
+)
+
+// maxGlobs bounds globCache: patterns come from agents. Past it the cache
+// starts over, which costs recompiling the patterns still in use.
+const maxGlobs = 1000
 
 func globRE(pat string) *regexp.Regexp {
 	if re, ok := globCache.Load(pat); ok {
@@ -196,6 +204,10 @@ func globRE(pat string) *regexp.Regexp {
 	}
 	b.WriteString("$")
 	re := regexp.MustCompile(b.String())
+	if globCount.Add(1) > maxGlobs {
+		globCache.Clear()
+		globCount.Store(1)
+	}
 	globCache.Store(pat, re)
 	return re
 }

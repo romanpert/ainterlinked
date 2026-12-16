@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	_ "modernc.org/sqlite"
 )
@@ -254,7 +255,7 @@ func oneLine(s string, n int) string {
 		switch {
 		case r == '\n' || r == '\r' || r == '\t':
 			b.WriteRune(' ')
-		case r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == 0x2028 || r == 0x2029:
+		case isControl(r) || isHidden(r):
 		default:
 			b.WriteRune(r)
 		}
@@ -264,6 +265,34 @@ func oneLine(s string, n int) string {
 
 func isControl(r rune) bool {
 	return r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == 0x2028 || r == 0x2029
+}
+
+// isHidden reports characters that show nothing or reorder what is shown
+// (direction overrides, zero-width, variation selectors, tags): a short
+// field has no use for them and they can carry text only a model reads.
+func isHidden(r rune) bool {
+	switch {
+	case unicode.Is(unicode.Cf, r), isTag(r), r >= 0xFE00 && r <= 0xFE0F, r >= 0xE0100 && r <= 0xE01EF:
+		return true
+	case r == 0x115F, r == 0x1160, r == 0x3164, r == 0xFFA0: // Hangul fillers
+		return true
+	}
+	return false
+}
+
+// isTag reports the Unicode tag block: an invisible copy of ASCII.
+func isTag(r rune) bool { return r >= 0xE0000 && r <= 0xE007F }
+
+// cleanBody drops from a long text what no reader can see in it: tag
+// characters and NUL (which Postgres can't store). The rest is the
+// sender's: emoji are built with other invisible characters.
+func cleanBody(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == 0 || isTag(r) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // hasControl reports line breaks or other control characters (spaces, even

@@ -72,6 +72,7 @@ const MaxBody = 16000
 // follows the recipient's broadcast/topic preference (urgent too, unless the
 // human sent it). A broadcast spends one of the sender's BroadcastBurst.
 func (s *Store) Send(ctx context.Context, r SendReq) (Message, error) {
+	r.Body = cleanBody(r.Body)
 	if strings.TrimSpace(r.Body) == "" {
 		return Message{}, errors.New("body is required")
 	}
@@ -84,9 +85,12 @@ func (s *Store) Send(ctx context.Context, r SendReq) (Message, error) {
 	}
 	var parent Message
 	if r.ReplyTo > 0 {
-		parent, err = scanMsg(s.db.QueryRowContext(ctx, `SELECT `+msgCols+` FROM messages WHERE id=?`, r.ReplyTo))
+		// Only to a message you wrote or got: a reply joins its thread. One
+		// that isn't yours answers like one that doesn't exist.
+		parent, err = scanMsg(s.db.QueryRowContext(ctx, `SELECT `+msgCols+` FROM messages m WHERE m.id=? AND (?=1 OR `+visible+`)`,
+			r.ReplyTo, b2i(isHuman(sender)), sender.ID, sender.ID))
 		if err != nil {
-			return Message{}, fmt.Errorf("reply_to: no message #%d", r.ReplyTo)
+			return Message{}, fmt.Errorf("reply_to: no message #%d of yours", r.ReplyTo)
 		}
 	}
 	display := r.To
@@ -577,25 +581,27 @@ func (s *Store) Wait(ctx context.Context, agent string, timeout time.Duration) (
 	}
 }
 
-// inThread reports whether agent wrote or received a message of thread.
-func (s *Store) inThread(ctx context.Context, thread int64, agent string) bool {
-	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM messages m LEFT JOIN receipts r ON r.message_id=m.id
-		WHERE m.thread_id=? AND (m.sender_id=? OR r.agent_id=?)`, thread, agent, agent).Scan(&n)
-	return err == nil && n > 0
-}
+// visible selects the messages m an agent wrote or received (bind its id
+// twice). Being in a thread isn't enough: a private reply to a broadcast is
+// in the thread of everyone who got the broadcast.
+const visible = `(m.sender_id=? OR EXISTS (SELECT 1 FROM receipts v WHERE v.message_id=m.id AND v.agent_id=?))`
 
-// Thread returns every message in a thread, oldest first. Only participants
-// (sender or recipient of some message in it) may read it.
+// Thread returns the messages of a thread that agent wrote or received,
+// oldest first; the human (and the hub itself, agent "") reads all of it.
+// id is one of those messages, or the thread's own number.
 func (s *Store) Thread(ctx context.Context, agent string, id int64) ([]Message, error) {
-	var thread int64
-	if err := s.db.QueryRowContext(ctx, `SELECT thread_id FROM messages WHERE id=?`, id).Scan(&thread); err != nil {
-		return nil, fmt.Errorf("no message #%d", id)
+	all := agent == ""
+	if !all {
+		me, err := s.Get(ctx, agent)
+		if err != nil {
+			return nil, err
+		}
+		all = isHuman(me)
 	}
-	if agent != "" && !s.inThread(ctx, thread, agent) {
-		return nil, fmt.Errorf("you are not part of thread #%d", thread)
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+msgCols+` FROM messages WHERE thread_id=? ORDER BY id`, thread)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+msgCols+` FROM messages m
+		WHERE m.thread_id=(SELECT m.thread_id FROM messages m WHERE m.id=? AND (m.thread_id=m.id OR ?=1 OR `+visible+`))
+		  AND (?=1 OR `+visible+`) ORDER BY m.id`,
+		id, b2i(all), agent, agent, b2i(all), agent, agent)
 	if err != nil {
 		return nil, err
 	}
@@ -608,10 +614,17 @@ func (s *Store) Thread(ctx context.Context, agent string, id int64) ([]Message, 
 		}
 		out = append(out, m)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no message #%d of yours", id)
+	}
+	return out, nil
 }
 
-// ThreadSummary is one conversation an agent took part in.
+// ThreadSummary is one conversation an agent took part in, as that agent
+// sees it: the count, the last message and the subject are of its own.
 type ThreadSummary struct {
 	ThreadID int64   `json:"thread_id"`
 	Subject  string  `json:"subject,omitempty"`
@@ -626,22 +639,23 @@ func (s *Store) Threads(ctx context.Context, agent string, limit int) ([]ThreadS
 	if limit <= 0 || limit > 100 {
 		limit = 15
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT m.thread_id, count(*), max(m.id) FROM messages m
+	rows, err := s.db.QueryContext(ctx, `SELECT m.thread_id, count(*), min(m.id), max(m.id) FROM messages m
 		WHERE m.thread_id IN (
 		  SELECT thread_id FROM messages WHERE sender_id=?
 		  UNION SELECT m2.thread_id FROM receipts r JOIN messages m2 ON m2.id=r.message_id WHERE r.agent_id=? AND r.mode='full')
-		GROUP BY m.thread_id ORDER BY max(m.id) DESC LIMIT ?`, agent, agent, limit)
+		  AND `+visible+`
+		GROUP BY m.thread_id ORDER BY max(m.id) DESC LIMIT ?`, agent, agent, agent, agent, limit)
 	if err != nil {
 		return nil, err
 	}
 	type row struct {
-		thread, last int64
-		n            int
+		thread, first, last int64
+		n                   int
 	}
 	var list []row
 	for rows.Next() {
 		var x row
-		if err := rows.Scan(&x.thread, &x.n, &x.last); err != nil {
+		if err := rows.Scan(&x.thread, &x.n, &x.first, &x.last); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -655,7 +669,7 @@ func (s *Store) Threads(ctx context.Context, agent string, limit int) ([]ThreadS
 			continue
 		}
 		var subj string
-		_ = s.db.QueryRowContext(ctx, `SELECT subject FROM messages WHERE id=?`, x.thread).Scan(&subj)
+		_ = s.db.QueryRowContext(ctx, `SELECT subject FROM messages WHERE id=?`, x.first).Scan(&subj)
 		out = append(out, ThreadSummary{ThreadID: x.thread, Subject: subj, Count: x.n, Last: last})
 	}
 	return out, nil
