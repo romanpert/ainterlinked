@@ -203,8 +203,10 @@ func TestOnePersonDoesntFillTheLine(t *testing.T) {
 			}
 		}()
 	}
-	for refused.Load() < maxWaiting-maxWaitingPerson {
-		time.Sleep(time.Millisecond)
+	for began := time.Now(); refused.Load() < maxWaiting-maxWaitingPerson; time.Sleep(time.Millisecond) {
+		if time.Since(began) > maxWait/2 { // later they would be giving up, not refused
+			t.Fatalf("only %d of ana's were refused", refused.Load())
+		}
 	}
 	waits := make(chan error, 1)
 	quick, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
