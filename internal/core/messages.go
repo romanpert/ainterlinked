@@ -565,7 +565,7 @@ func (s *Store) Thread(ctx context.Context, agent string, id int64) ([]Message, 
 	if err != nil {
 		return nil, err
 	}
-	out, err := ReadThread(s.reading(ctx), me.ID, id, isHuman(me))
+	out, err := ReadThread(s.reading(ctx), me.ID, id, 0, 0, isHuman(me))
 	if err != nil {
 		return nil, fmt.Errorf("#%d: %w", id, err)
 	}

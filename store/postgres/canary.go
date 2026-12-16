@@ -129,7 +129,7 @@ func (d *DB) Canary(ctx context.Context) error {
 
 	// The tables the everyday role can't read, asked as administration.
 	for org, want := range map[string]int{CanaryOrg: 1, "@otra": 0} {
-		err := probe(ctx, d.admin, core.Scope{Org: org}, func(tx *sql.Tx) error {
+		err := probe(ctx, d.watchAdmin, core.Scope{Org: org}, func(tx *sql.Tx) error {
 			for _, t := range []string{"audit", "spent", "tombstones"} {
 				var n int
 				if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM bus.`+t).Scan(&n); err != nil {

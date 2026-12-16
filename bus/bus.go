@@ -26,6 +26,9 @@ type Store interface {
 	core.Backend
 	// Admin is the same database as the administration role.
 	Admin() core.Backend
+	// Background is Admin on other connections: long work there doesn't
+	// keep anyone from being revoked.
+	Background() core.Backend
 	// Due lists organizations with background work waiting.
 	Due(ctx context.Context, now time.Time) ([]string, error)
 	// Sequences is the last event number of each organization.
@@ -85,6 +88,9 @@ func New(ctx context.Context, db Store, o Options) (*Bus, error) {
 	_, epoch, err := db.Identity(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if o.Ledger == nil {
+		o.Ledger = noLedger{}
 	}
 	return &Bus{db: db, seen: seen{since: o.Now().UnixMilli()}, now: o.Now, log: o.Log, epoch: epoch, gate: newGate(o.Conns), rates: &rates{now: o.Now},
 		ledger: o.Ledger, copies: o.Copies}, nil
@@ -161,16 +167,19 @@ func (b *Bus) serve(ctx context.Context, a Actor, m method, r Request, p params,
 	if !slices.Contains(a.Spaces, space) {
 		return nil, refuse(CodeSpace)
 	}
-	if m.creates {
-		if !validRef.MatchString(r.Retry) || len(r.Retry) < 8 {
-			return nil, badField("Idempotency-Key", nil)
-		}
+	if m.write {
 		l := b.limits.get(a.Org)
-		if wait := b.rates.take(
-			charge{a.Org + "|org|", l.PerMinute},
-			charge{a.Org + "|persona|" + a.Person, l.PerPerson},
-			charge{a.Org + "|puesto|" + a.PostIn(space), l.PerAgent},
-		); wait > 0 {
+		// Everything written stays for days, even a change of state.
+		list := []charge{{a.Org + "|escrituras|", l.Writes, 1}, {a.Org + "|escrituras|" + a.Person, l.WritesPerson, 1}}
+		if m.creates {
+			if !validRef.MatchString(r.Retry) || len(r.Retry) < 8 {
+				return nil, badField("Idempotency-Key", nil)
+			}
+			list = append(list, charge{a.Org + "|org|", l.PerMinute, 1},
+				charge{a.Org + "|persona|" + a.Person, l.PerPerson, 1},
+				charge{a.Org + "|puesto|" + a.PostIn(space), l.PerAgent, 1})
+		}
+		if wait := b.rates.take(list...); wait > 0 {
 			return nil, &Error{Code: CodeTooMany, Retry: wait}
 		}
 	}
@@ -178,7 +187,7 @@ func (b *Bus) serve(ctx context.Context, a Actor, m method, r Request, p params,
 	if m.write {
 		use = writing
 	}
-	leave, err := b.gate.enter(ctx, a.Org, use)
+	leave, err := b.gate.enter(ctx, a.Org, a.Person, use)
 	if err != nil {
 		return nil, err
 	}
@@ -245,13 +254,17 @@ func admit(tx core.Querier, a Actor) (Limits, error) {
 	if err != nil {
 		return Limits{}, err
 	}
-	// The signer's clock may be ahead by what Verify allows: a pass dated
-	// just after the revocation may be from before it. A new one is good
-	// once those seconds are over.
-	if erased > 0 || before >= 0 && a.IssuedAt.UnixMilli() <= before+clockSkew.Milliseconds() {
+	if erased > 0 || a.signedBy(before) {
 		return Limits{}, refuse(CodeRevoked)
 	}
 	return parseLimits(raw)
+}
+
+// signedBy says if a pass may be from before a revocation (-1 = there is
+// none). The signer's clock may be ahead by what Verify allows, so one dated
+// just after it counts too; a new one is good once those seconds are over.
+func (a Actor) signedBy(before int64) bool {
+	return before >= 0 && a.IssuedAt.UnixMilli() <= before+clockSkew.Milliseconds()
 }
 
 func (c *call) hasEntered() error {
@@ -320,7 +333,7 @@ func audit(tx core.Tx, now int64, a Actor, method, space string, ref int64, code
 func (b *Bus) denied(ctx context.Context, a Actor, method, space string, why error) {
 	code := CodeOf(why)
 	switch code {
-	case CodeForbidden, CodeSpace, CodeRevoked, CodeNotFound, CodeNoTarget, CodeAmbiguous, CodeFull:
+	case CodeForbidden, CodeSpace, CodeRevoked, CodeNotFound, CodeNoTarget, CodeAmbiguous, CodeFull, CodeBadPass:
 	case CodeInternal:
 		b.log.Error("request failed", "metodo", method, "org", a.Org, "error", why)
 		return
@@ -328,7 +341,7 @@ func (b *Bus) denied(ctx context.Context, a Actor, method, space string, why err
 		return
 	}
 	// Refusals are cheap to cause: past a rate they go to the log only.
-	if b.rates.take(charge{a.Org + "|negadas|" + a.Person, 60}) > 0 {
+	if b.rates.take(charge{a.Org + "|negadas|" + a.Person, 60, 1}) > 0 {
 		return
 	}
 	if !validRef.MatchString(space) {
@@ -336,7 +349,7 @@ func (b *Bus) denied(ctx context.Context, a Actor, method, space string, why err
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	leave, err := b.gate.enter(ctx, a.Org, writing)
+	leave, err := b.gate.enter(ctx, a.Org, a.Person, writing)
 	if err != nil {
 		return
 	}

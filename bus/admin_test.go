@@ -1,12 +1,13 @@
 package bus_test
 
 import (
-	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/romanpert/ainterlinked/bus"
 	. "github.com/romanpert/ainterlinked/bus/bustest"
+	"github.com/romanpert/ainterlinked/server"
 )
 
 func TestAdministrationIsForOneOperationOneBodyAndOnce(t *testing.T) {
@@ -372,34 +374,44 @@ func TestWhatIsPastItsTimeIsForgotten(t *testing.T) {
 	same(t, "the text counted", column(w, "una", `SELECT person||':'||bytes FROM usage WHERE bytes>0`), "ana:8")
 	work(24 * 24 * time.Hour)
 	same(t, "after a month", column(w, "una", `SELECT body FROM messages`), "")
-	if late, last := w.Bus.Pending(); late != 0 || last != nil {
-		t.Errorf("late %d, %v", late, last)
+	if late, failed, last := w.Bus.Pending(); late+failed != 0 || last != nil {
+		t.Errorf("late %d, failed %d, %v", late, failed, last)
 	}
 }
 
-// ledger records what was kept outside the database, in order.
-type ledger struct {
-	lines []string
-	fail  bool
+// broken is a state file whose disk is full.
+type broken struct {
+	*server.State
+	full bool
 }
 
-func (l *ledger) note(s string) error {
-	if l.fail {
-		return context.DeadlineExceeded
+func (b *broken) OrgErased(org string, at time.Time) error {
+	if b.full {
+		return errors.New("disk full")
 	}
-	l.lines = append(l.lines, s)
-	return nil
+	return b.State.OrgErased(org, at)
 }
-func (l *ledger) OrgErased(org string, _ time.Time) error { return l.note("org " + org) }
-func (l *ledger) PersonErased(org, p string, _ time.Time) error {
-	return l.note("person " + org + " " + p)
+
+func (b *broken) PersonErased(org, person string, at time.Time) error {
+	if b.full {
+		return errors.New("disk full")
+	}
+	return b.State.PersonErased(org, person, at)
 }
-func (l *ledger) PersonReadmitted(org, p string) error { return l.note("back " + org + " " + p) }
+
+func state(t *testing.T) *server.State {
+	t.Helper()
+	s, err := server.LoadState(filepath.Join(t.TempDir(), "estado.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
 
 // If what outlives a restored copy can't be written, nothing is erased:
 // afterwards nobody would know.
 func TestNothingIsErasedWithoutNotingItOutside(t *testing.T) {
-	l := &ledger{fail: true}
+	l := &broken{state(t), true}
 	w := New(t, bus.Options{Ledger: l})
 	fill(w)
 	if _, err := w.Do("una", bus.OpForget, `{"persona":"ana"}`); err == nil {
@@ -408,28 +420,170 @@ func TestNothingIsErasedWithoutNotingItOutside(t *testing.T) {
 	if _, err := w.Do("una", bus.OpErase, `{}`); err != nil {
 		t.Fatal(err)
 	}
-	w.Clock.Add(25 * time.Hour)
-	if err := w.Bus.Work(ctx); err == nil {
-		t.Error("the organization was erased")
+	work := func(d time.Duration) (failed int) {
+		t.Helper()
+		w.Clock.Add(d)
+		if err := w.Bus.Work(ctx); err != nil {
+			t.Fatal(err)
+		}
+		_, failed, _ = w.Bus.Pending()
+		return failed
 	}
+	same(t, "failed", work(25*time.Hour), 1)
 	same(t, "still there", len(mentions(everything(t, w, "una"), "de ana en una")), 1)
-	l.fail = false
-	if err := w.Bus.Work(ctx); err != nil {
-		t.Fatal(err)
-	}
-	same(t, "noted", l.lines, []string{"org una"})
+	l.full = false
+	same(t, "failed afterwards", work(2*time.Minute), 0)
+	same(t, "noted", l.Past().Orgs, []string{"una"})
+	same(t, "nothing left to do", len(l.Pending().Orgs), 0)
 	same(t, "erased", len(mentions(everything(t, w, "una"), "messages ")), 0)
 }
 
-func TestARestoredCopyIsErasedAgain(t *testing.T) {
-	w := New(t, bus.Options{})
-	fill(w) // as if the copy were from before the erasures
-	if err := w.Bus.EraseAgain(ctx, []string{"una", "desconocida"}, map[string][]string{"otra": {"ana"}, "desconocida": {"x"}}); err != nil {
+// Cut at any point, an erasure is finished by background work, and started
+// again it doesn't change what its receipt says.
+func TestAnErasureIsFinishedOnce(t *testing.T) {
+	s := state(t)
+	w := New(t, bus.Options{Ledger: s})
+	fill(w)
+	// As it is left when the service dies right after noting it.
+	if err := errors.Join(s.PersonErased("una", "ana", w.Clock.Now()), s.OrgErased("otra", w.Clock.Now())); err != nil {
 		t.Fatal(err)
 	}
-	same(t, "una", len(mentions(everything(t, w, "una"), "messages ")), 0)
-	same(t, "ana in otra", len(mentions(everything(t, w, "otra"), "de ana en otra")), 0)
-	same(t, "bea in otra", len(mentions(everything(t, w, "otra"), "de bea en otra")), 1)
-	_, err := w.Who("otra", "agente", "ana", "director", "asm:1").Try("entrar", Args{"nombre": "x"})
-	wantCode(t, "ana stays out", err, bus.CodeRevoked)
+	for range 3 {
+		if err := w.Bus.Work(ctx); err != nil {
+			t.Fatal(err)
+		}
+		w.Clock.Add(2 * time.Minute)
+	}
+	same(t, "what ana wrote", len(mentions(everything(t, w, "una"), "de ana en")), 0)
+	same(t, "the other organization", len(everything(t, w, "otra")), 1)
+	p := s.Pending()
+	same(t, "pending", len(p.Orgs)+len(p.People), 0)
+	if err := s.OrgErased("otra", w.Clock.Now()); err != nil { // again, for nothing
+		t.Fatal(err)
+	}
+	if err := w.Bus.Work(ctx); err != nil {
+		t.Fatal(err)
+	}
+	same(t, "receipts", column(w, "una", `SELECT count(*)::text FROM admin_log WHERE op='org.borrada'`), "1")
+}
+
+// A copy brings back the past; the state file says what was decided since.
+func TestRestoringBringsBackNeitherTheErasedNorTheDecided(t *testing.T) {
+	w := New(t, bus.Options{})
+	fill(w) // as the copy has it: ana is there and everyone is working
+	for _, org := range []string{"parada", "por-borrar", "anulada", "olvidada"} {
+		w.Org(org)
+	}
+	for _, org := range []string{"anulada", "olvidada"} { // waiting in the copy to be erased
+		if _, err := w.Do(org, bus.OpErase, `{}`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.Clock.Add(48 * time.Hour)
+	now, later := w.Clock.Now().UnixMilli(), w.Clock.Now().Add(time.Hour).UnixMilli()
+	w.Who("otra", "persona", "eva", "", "asm:1").Enter("Eva").Send("persona:bea", "eva ya ha vuelto")
+	stopped, err := w.Bus.Restore(ctx, bus.Past{
+		People: []bus.PastPerson{
+			{Org: "una", Person: "ana", At: now},
+			{Org: "otra", Person: "ana", At: now, Back: now + 1},          // the copy is from before erasing her
+			{Org: "otra", Person: "eva", At: now - 60_000, Back: now - 1}, // and this is hers from after it
+			{Org: "desconocida", Person: "x", At: now},
+		},
+		States: map[string]bus.PastState{"una": {State: "active"}, "otra": {State: "active"}, "parada": {State: "suspended"},
+			"por-borrar": {State: "deleting", DeleteAt: later}, "anulada": {State: "suspended"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Bus.Work(ctx); err != nil {
+		t.Fatal(err)
+	}
+	same(t, "to be looked at", stopped, []string{"olvidada"})
+	for org, want := range map[string]string{"una": "active:0", "parada": "suspended:0", "por-borrar": fmt.Sprint("deleting:", later), "anulada": "suspended:0", "olvidada": "suspended:0"} {
+		same(t, org, column(w, org, `SELECT state||':'||delete_at FROM orgs`), want)
+	}
+	for _, org := range []string{"una", "otra"} {
+		rows := everything(t, w, org)
+		same(t, "ana in "+org, len(mentions(rows, "de ana en")), 0)
+		same(t, "bea in "+org, len(mentions(rows, "de bea en")), 1)
+	}
+	same(t, "eva", len(mentions(everything(t, w, "otra"), "eva ya ha vuelto")), 1)
+	_, err = w.Who("una", "agente", "ana", "director", "asm:1").Try("entrar", Args{"nombre": "x"})
+	wantCode(t, "ana, erased", err, bus.CodeRevoked)
+	w.Clock.Add(time.Minute)
+	same(t, "ana, let in again, starts empty", w.Who("otra", "agente", "ana", "director", "asm:1").Enter("Director").Inbox(), []string{})
+}
+
+// Whoever administers can be the one erased.
+func TestErasingOneselfLeavesNoName(t *testing.T) {
+	w := New(t, bus.Options{})
+	w.Org("una")
+	w.Who("una", "persona", "admin", "", "asm:1").Enter("La administradora")
+	w.Clock.Add(time.Minute)
+	if _, err := w.Do("una", bus.OpForget, `{"persona":"admin"}`); err != nil {
+		t.Fatal(err)
+	}
+	same(t, "in the trail", column(w, "una", `SELECT method FROM audit WHERE person='admin'`), "")
+	w.Clock.Add(time.Minute)
+	_, err := w.Do("una", bus.OpReadmit, `{"persona":"admin"}`)
+	wantCode(t, "and administers no more", err, bus.CodeRevoked)
+}
+
+func TestARevokedPersonDoesntAdminister(t *testing.T) {
+	w := New(t, bus.Options{})
+	w.Org("una")
+	body := []byte(`{}`)
+	pass, err := w.Ring.Verify(w.AdminPass("una", bus.OpErase, body)) // signed, and not used yet
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Do("una", bus.OpRevoke, `{"tipo":"persona","valor":"admin"}`); err != nil {
+		t.Fatal(err)
+	}
+	_, err = w.Bus.Call(ctx, pass, bus.Request{Method: bus.OpErase, Body: body})
+	wantCode(t, "with a pass from before", err, bus.CodeRevoked)
+	same(t, "the attempt", column(w, "una", `SELECT code FROM audit WHERE method='org.borrar'`), "revocado")
+	_, err = w.Who("una", "persona", "eva", "", "asm:1").Try(bus.OpErase, nil)
+	wantCode(t, "with an everyday pass", err, bus.CodeForbidden)
+	same(t, "both attempts", column(w, "una", `SELECT person||':'||code FROM audit WHERE method='org.borrar'`), "admin:revocado,eva:sin_permiso")
+}
+
+// Losing a space and getting it back later doesn't open what happened in
+// between, nor what was waiting.
+func TestComingBackToASpaceIsComingAnew(t *testing.T) {
+	w := New(t, bus.Options{})
+	w.Org("una")
+	ana := w.Who("una", "agente", "ana", "director", "asm:1").Enter("Director")
+	luis := w.Who("una", "persona", "luis", "", "asm:1", "asm:2").Enter("Luis")
+	luis.In("asm:2").Enter("Luis")
+	luis.Call("suscribir", Args{"temas": []string{"obra"}})
+	said := luis.Send("agente:director@ana", "esto lo dijo luis")
+	ana.Send("persona:luis", "sin leer")
+	old := luis.Actor()
+	w.Clock.Add(time.Minute)
+	if _, err := w.Do("una", bus.OpEject, `{"persona":"luis","espacio":"asm:1"}`); err != nil {
+		t.Fatal(err)
+	}
+	_, err := w.Bus.Call(ctx, old, bus.Request{Method: "entrar", Body: []byte(`{"espacio":"asm:1","nombre":"Luis"}`)})
+	wantCode(t, "with the pass that had the space", err, bus.CodeRevoked)
+	_, err = ana.Try("enviar", Args{"a": "#obra", "cuerpo": "mientras no estaba"})
+	wantCode(t, "his topics", err, bus.CodeNoTarget)
+	_, err = ana.Try("enviar", Args{"a": "persona:luis", "cuerpo": "mientras no estaba"})
+	wantCode(t, "his mailbox", err, bus.CodeNoTarget)
+	ana.Call("estado", Args{"estado": "working"})
+	// What he said stays, and whose it is.
+	m := ana.Call("hilo", Args{"numero": said})["mensajes"].([]any)[0].(map[string]any)
+	from := m["origen"].(map[string]any)
+	same(t, "who said it", []any{from["tipo"], from["persona"]}, []any{bus.Gone, "luis"})
+
+	w.Clock.Add(time.Minute)
+	luis.In("asm:2").Call("buzon", nil) // the other space is untouched
+	luis.Enter("Luis")
+	same(t, "his mail", luis.Inbox(), []string{})
+	epoch, _, _ := strings.Cut(poll(t, luis, "", 0).Cursor, ".")
+	for _, e := range poll(t, luis, epoch+".0", 0).Events {
+		if e.Space == "asm:1" {
+			t.Errorf("he sees what happened: %+v", e)
+		}
+	}
 }

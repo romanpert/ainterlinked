@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/romanpert/ainterlinked/bus"
 )
 
 // State is what must not go back when the database does. It lives in a file
@@ -26,26 +28,42 @@ type stateData struct {
 	Base   string           `json:"base"`
 	Epoch  string           `json:"epoca"`
 	Orgs   map[string]int64 `json:"numeros"`
+	States map[string]told  `json:"estados"`
 	Erased struct {
-		Orgs   map[string]int64            `json:"organizaciones"`
-		People map[string]map[string]int64 `json:"personas"`
+		Orgs   map[string]erasure            `json:"organizaciones"`
+		People map[string]map[string]erasure `json:"personas"`
 	} `json:"borradas"`
 }
 
+// told is what an organization was last told to be.
+type told struct {
+	State    string `json:"estado"`
+	DeleteAt int64  `json:"se_borra,omitempty"`
+}
+
+// erasure was asked for at At. Once Done it is repeated only on a restored
+// copy. Back is when the person was let in again.
+type erasure struct {
+	At   int64 `json:"en"`
+	Done bool  `json:"hecho"`
+	Back int64 `json:"readmitida,omitempty"`
+}
+
 func (d stateData) clone() stateData {
-	d.Orgs, d.Erased.Orgs = maps.Clone(d.Orgs), maps.Clone(d.Erased.Orgs)
-	people := make(map[string]map[string]int64, len(d.Erased.People))
+	d.Orgs, d.States, d.Erased.Orgs = copyOfMap(d.Orgs), copyOfMap(d.States), copyOfMap(d.Erased.Orgs)
+	people := make(map[string]map[string]erasure, len(d.Erased.People))
 	for org, m := range d.Erased.People {
-		people[org] = maps.Clone(m)
+		people[org] = copyOfMap(m)
 	}
 	d.Erased.People = people
-	if d.Orgs == nil {
-		d.Orgs = map[string]int64{}
-	}
-	if d.Erased.Orgs == nil {
-		d.Erased.Orgs = map[string]int64{}
-	}
 	return d
+}
+
+// copyOfMap is never nil.
+func copyOfMap[V any](m map[string]V) map[string]V {
+	out := make(map[string]V, len(m))
+	maps.Copy(out, m)
+	return out
 }
 
 // ErrRestored means the database isn't the one this service left: it must
@@ -95,31 +113,59 @@ func (s *State) Check(base, epoch string, seqs map[string]int64) error {
 
 // Save notes which database this is and how far each organization has got.
 func (s *State) Save(base, epoch string, seqs map[string]int64) error {
-	return s.change(func(d *stateData) { d.Base, d.Epoch, d.Orgs = base, epoch, maps.Clone(seqs) })
+	return s.change(func(d *stateData) { d.Base, d.Epoch, d.Orgs = base, epoch, copyOfMap(seqs) })
 }
 
-// Erased are the organizations and people erased.
-func (s *State) Erased() (orgs []string, people map[string][]string) {
+// Past is all that has to be done again on a restored copy.
+func (s *State) Past() bus.Past { return s.past(true) }
+
+// Pending implements bus.Ledger: what was asked for and isn't done.
+func (s *State) Pending() bus.Past { return s.past(false) }
+
+func (s *State) past(all bool) bus.Past {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for org := range s.d.Erased.Orgs {
-		orgs = append(orgs, org)
-	}
-	people = map[string][]string{}
-	for org, m := range s.d.Erased.People {
-		for p := range m {
-			people[org] = append(people[org], p)
+	p := bus.Past{States: map[string]bus.PastState{}}
+	for org, e := range s.d.Erased.Orgs {
+		if all || !e.Done {
+			p.Orgs = append(p.Orgs, org)
 		}
 	}
-	return orgs, people
+	for org, m := range s.d.Erased.People {
+		for person, e := range m {
+			if all || !e.Done && e.Back == 0 {
+				p.People = append(p.People, bus.PastPerson{Org: org, Person: person, At: e.At, Back: e.Back})
+			}
+		}
+	}
+	for org, t := range s.d.States {
+		p.States[org] = bus.PastState{State: t.State, DeleteAt: t.DeleteAt}
+	}
+	return p
+}
+
+// OrgState implements bus.Ledger.
+func (s *State) OrgState(org, state string, deleteAt int64) error {
+	return s.change(func(d *stateData) { d.States[org] = told{state, deleteAt} })
 }
 
 // OrgErased implements bus.Ledger. The people erased in it go with it.
 func (s *State) OrgErased(org string, at time.Time) error {
 	return s.change(func(d *stateData) {
-		d.Erased.Orgs[org] = at.UnixMilli()
+		d.Erased.Orgs[org] = erasure{At: at.UnixMilli()}
 		delete(d.Erased.People, org)
 		delete(d.Orgs, org)
+		delete(d.States, org)
+	})
+}
+
+// OrgDone implements bus.Ledger.
+func (s *State) OrgDone(org string) error {
+	return s.change(func(d *stateData) {
+		if e, ok := d.Erased.Orgs[org]; ok {
+			e.Done = true
+			d.Erased.Orgs[org] = e
+		}
 	})
 }
 
@@ -127,15 +173,31 @@ func (s *State) OrgErased(org string, at time.Time) error {
 func (s *State) PersonErased(org, person string, at time.Time) error {
 	return s.change(func(d *stateData) {
 		if d.Erased.People[org] == nil {
-			d.Erased.People[org] = map[string]int64{}
+			d.Erased.People[org] = map[string]erasure{}
 		}
-		d.Erased.People[org][person] = at.UnixMilli()
+		d.Erased.People[org][person] = erasure{At: at.UnixMilli()}
 	})
 }
 
-// PersonReadmitted implements bus.Ledger.
-func (s *State) PersonReadmitted(org, person string) error {
-	return s.change(func(d *stateData) { delete(d.Erased.People[org], person) })
+// PersonDone implements bus.Ledger.
+func (s *State) PersonDone(org, person string) error {
+	return s.change(func(d *stateData) {
+		if e, ok := d.Erased.People[org][person]; ok {
+			e.Done = true
+			d.Erased.People[org][person] = e
+		}
+	})
+}
+
+// PersonReadmitted implements bus.Ledger. The erasure is still remembered: a
+// copy from before it has to lose what was theirs then.
+func (s *State) PersonReadmitted(org, person string, at time.Time) error {
+	return s.change(func(d *stateData) {
+		if e, ok := d.Erased.People[org][person]; ok {
+			e.Back = at.UnixMilli()
+			d.Erased.People[org][person] = e
+		}
+	})
 }
 
 // change writes the new state whole to another file and puts it in place,

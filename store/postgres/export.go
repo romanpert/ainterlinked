@@ -20,7 +20,7 @@ var exported = []struct{ table, skip, order string }{
 // Export writes every row of an organization as a JSON line, all of them as
 // they were at one moment.
 func (d *DB) Export(ctx context.Context, org string, w io.Writer) error {
-	tx, err := begin(ctx, d.admin, core.Scope{Org: org}, opts{readOnly: true, admin: true})
+	tx, err := begin(ctx, d.work, core.Scope{Org: org}, opts{readOnly: true, admin: true})
 	if err != nil {
 		return busy(err)
 	}

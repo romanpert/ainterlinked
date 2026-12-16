@@ -29,13 +29,14 @@ const (
 	OpKeep     = "org.anular_borrado"
 	OpForget   = "persona.borrar"
 	OpReadmit  = "persona.readmitir"
+	OpEject    = "espacio.sacar"
 	OpRevoke   = "revocar"
 	eraseAfter = 24 * time.Hour
 )
 
 var adminOps = map[string]func(ctx context.Context, c *adminCall) (any, error){
 	OpCreate: createOrg, OpLimits: setLimits, OpSuspend: suspend, OpResume: resume, OpExport: nil,
-	OpErase: eraseOrg, OpKeep: keepOrg, OpForget: forget, OpReadmit: readmit, OpRevoke: revoke,
+	OpErase: eraseOrg, OpKeep: keepOrg, OpForget: forget, OpReadmit: readmit, OpEject: eject, OpRevoke: revoke,
 }
 
 func isAdminMethod(m string) bool { _, ok := adminOps[m]; return ok }
@@ -48,14 +49,6 @@ func AdminMethods() []string {
 	}
 	slices.Sort(out)
 	return out
-}
-
-// Ledger keeps what must outlive a restored copy of the database, outside
-// it (server.StateFile). It is written before anything is erased.
-type Ledger interface {
-	OrgErased(org string, at time.Time) error
-	PersonErased(org, person string, at time.Time) error
-	PersonReadmitted(org, person string) error
 }
 
 // adminCall is one operation, with its pass checked.
@@ -72,11 +65,13 @@ func (c *adminCall) now() time.Time { return c.b.now() }
 // can't be used again unless nothing was done.
 func (c *adminCall) spend(ctx context.Context, fn func(tx core.Tx) error) error {
 	err := c.b.db.Admin().Write(ctx, core.Scope{Org: c.a.Org, Person: c.a.Person}, func(_ context.Context, tx core.Tx) error {
-		var used int
-		if err := tx.QueryRow(`SELECT count(*) FROM spent WHERE jti=?`, c.a.ID).Scan(&used); err != nil {
+		var used, erased int
+		var before int64
+		if err := tx.QueryRow(`SELECT (SELECT count(*) FROM spent WHERE jti=?), (SELECT count(*) FROM erased WHERE person=?),
+			(SELECT coalesce(max(before),-1) FROM revocations WHERE kind='persona' AND value=?)`, c.a.ID, c.a.Person, c.a.Person).Scan(&used, &erased, &before); err != nil {
 			return err
 		}
-		if used > 0 {
+		if used > 0 || erased > 0 || c.a.signedBy(before) {
 			return refuse(CodeRevoked)
 		}
 		if _, err := tx.Exec(`INSERT INTO spent(jti,exp) VALUES(?,?)`, c.a.ID, c.a.Expires.UnixMilli()); err != nil {
@@ -117,17 +112,25 @@ func (b *Bus) adminCall(a Actor, r Request) (*adminCall, error) {
 
 func (b *Bus) callAdmin(ctx context.Context, a Actor, r Request) (any, error) {
 	c, err := b.adminCall(a, r)
-	if err != nil {
-		return nil, err
+	var out any
+	if err == nil && r.Method == OpExport { // its answer is a stream: Export
+		err = refuse(CodeNoMethod)
 	}
-	if r.Method == OpExport { // its answer is a stream: Export
-		return nil, refuse(CodeNoMethod)
+	if err == nil {
+		out, err = adminOps[r.Method](ctx, c)
 	}
-	out, err := adminOps[r.Method](ctx, c)
-	if CodeOf(err) == CodeInternal && err != nil {
-		b.log.Error("administration failed", "operacion", r.Method, "org", a.Org, "error", err)
-	}
+	b.adminDenied(ctx, a, r.Method, err)
 	return out, err
+}
+
+// adminDenied records an operation that wasn't done, also in the service's
+// log: who tries to erase an organization is worth knowing.
+func (b *Bus) adminDenied(ctx context.Context, a Actor, op string, err error) {
+	if err == nil {
+		return
+	}
+	b.log.Warn("administration refused", "operacion", op, "org", a.Org, "por", a.Person, "error", err)
+	b.denied(ctx, a, op, "", err)
 }
 
 // state of an organization ("" = there is none).
@@ -189,7 +192,10 @@ func createOrg(ctx context.Context, c *adminCall) (any, error) {
 			string(limitsJSON(l)), c.now().UnixMilli(), c.now().Add(24*time.Hour).UnixMilli()); err != nil {
 			return err
 		}
-		return c.log(tx, l)
+		if err := c.log(tx, l); err != nil {
+			return err
+		}
+		return c.b.ledger.OrgState(c.a.Org, "active", 0)
 	})
 }
 
@@ -228,7 +234,10 @@ func (c *adminCall) move(ctx context.Context, to string, deleteAt int64, from ..
 		if _, err := tx.Exec(`UPDATE orgs SET state=?, delete_at=?, next_due=least(next_due, CASE WHEN ?::bigint>0 THEN ?::bigint ELSE next_due END)`, to, deleteAt, deleteAt, deleteAt); err != nil {
 			return err
 		}
-		return c.log(tx, nil)
+		if err := c.log(tx, nil); err != nil {
+			return err
+		}
+		return c.b.ledger.OrgState(c.a.Org, to, deleteAt)
 	})
 	c.b.Wake(c.a.Org) // whoever is listening finds out now
 	return err
@@ -281,7 +290,10 @@ func eraseOrg(ctx context.Context, c *adminCall) (any, error) {
 		if _, err := tx.Exec(`UPDATE orgs SET state='deleting', delete_at=?, next_due=least(next_due,?)`, at, at); err != nil {
 			return err
 		}
-		return c.log(tx, nil)
+		if err := c.log(tx, nil); err != nil {
+			return err
+		}
+		return c.b.ledger.OrgState(c.a.Org, "deleting", at)
 	})
 	c.b.Wake(c.a.Org)
 	return out, err
@@ -302,7 +314,10 @@ func keepOrg(ctx context.Context, c *adminCall) (any, error) {
 		if n, err := res.RowsAffected(); err != nil || n == 0 {
 			return errors.Join(err, refuse(CodeNotFound))
 		}
-		return c.log(tx, nil)
+		if err := c.log(tx, nil); err != nil {
+			return err
+		}
+		return c.b.ledger.OrgState(c.a.Org, "suspended", 0)
 	})
 	return map[string]any{"estado": "suspended"}, err
 }
@@ -361,6 +376,10 @@ func (c *adminCall) person() (string, error) {
 	return p.Person, nil
 }
 
+// forgetWait is how long whoever asked waits for an erasure. What is left
+// is finished by background work.
+const forgetWait = 20 * time.Second
+
 // forget erases a person: what they and their agents wrote, what they were
 // sent, and where they are named as an address. What others wrote about
 // them in a body is those others' text and stays.
@@ -370,34 +389,79 @@ func forget(ctx context.Context, c *adminCall) (any, error) {
 		return nil, err
 	}
 	// Out first, and kept even if erasing fails: an execution still running
-	// must not write again.
+	// must not write again. The line in the trail goes before erasing, or
+	// whoever erases themselves would leave their name in it.
 	err = c.spend(ctx, func(tx core.Tx) error {
 		if err := requireOrg(tx); err != nil {
 			return err
 		}
-		if c.b.ledger != nil { // before anything is gone, and once the pass is known to be good
-			if err := c.b.ledger.PersonErased(c.a.Org, person, c.now()); err != nil {
-				return err
-			}
+		if err := shutOut(tx, person, c.now()); err != nil {
+			return err
 		}
-		return shutOut(tx, person, c.now())
+		if err := c.log(tx, nil); err != nil {
+			return err
+		}
+		return c.b.ledger.PersonErased(c.a.Org, person, c.now()) // before anything is gone
 	})
 	if err != nil {
 		return nil, err
 	}
 	c.b.Wake(c.a.Org)
-	var rows map[string]int64
-	err = c.b.db.Admin().Write(ctx, core.Scope{Org: c.a.Org, Person: c.a.Person}, func(_ context.Context, tx core.Tx) error {
-		var err error
-		if rows, err = erasePerson(tx, person); err != nil {
-			return err
-		}
-		return c.log(tx, map[string]any{"filas": rows})
-	})
+	ctx, cancel := context.WithTimeout(ctx, forgetWait)
+	defer cancel()
+	rows, err := c.b.erasePerson(ctx, c.a.Org, person)
 	if err != nil {
-		return nil, translate(err)
+		c.b.log.Error("an erasure isn't finished", "org", c.a.Org, "error", err)
+		if _, none := c.b.ledger.(noLedger); none {
+			return nil, translate(err) // nobody would come back to it
+		}
+		return map[string]any{"pendiente": true}, nil
 	}
 	return map[string]any{"filas": rows}, nil
+}
+
+type ejectIn struct {
+	Person string `json:"persona"`
+	Space  string `json:"espacio"`
+}
+
+// eject takes a person and their agents out of a space. Their mailboxes
+// there go, with what was waiting in them: if they are let in again it is as
+// someone new, without what happened meanwhile. What they wrote stays.
+func eject(ctx context.Context, c *adminCall) (any, error) {
+	var p ejectIn
+	if err := decode(c.body, &p); err != nil {
+		return nil, err
+	}
+	if !validRef.MatchString(p.Person) {
+		return nil, badField("persona", nil)
+	}
+	if !validRef.MatchString(p.Space) {
+		return nil, badField("espacio", nil)
+	}
+	var n int64
+	err := c.spend(ctx, func(tx core.Tx) error {
+		if err := requireOrg(tx); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM events WHERE to_id<>'' AND to_id IN (SELECT id FROM posts WHERE person=? AND space=?)`, p.Person, p.Space); err != nil {
+			return err
+		}
+		res, err := tx.Exec(`DELETE FROM posts WHERE person=? AND space=?`, p.Person, p.Space)
+		if err != nil {
+			return err
+		}
+		if n, err = res.RowsAffected(); err != nil {
+			return err
+		}
+		// A pass already signed still names the space: it would walk back in.
+		if err := putRevocation(tx, "persona", p.Person, c.now()); err != nil {
+			return err
+		}
+		return c.log(tx, map[string]string{"espacio": p.Space})
+	})
+	c.b.Wake(c.a.Org)
+	return map[string]any{"puestos": n}, err
 }
 
 func shutOut(tx core.Tx, person string, now time.Time) error {
@@ -426,12 +490,12 @@ func readmit(ctx context.Context, c *adminCall) (any, error) {
 		if n, err := res.RowsAffected(); err != nil || n == 0 {
 			return errors.Join(err, refuse(CodeNotFound))
 		}
-		if err := c.log(tx, nil); err != nil || c.b.ledger == nil {
+		if err := c.log(tx, nil); err != nil {
 			return err
 		}
-		// Last, and before committing: were it still noted as erased, the
-		// next start would erase what they write from now on.
-		return c.b.ledger.PersonReadmitted(c.a.Org, person)
+		// Last, and before committing: were it still noted as out, a
+		// restored copy would shut them out again.
+		return c.b.ledger.PersonReadmitted(c.a.Org, person, c.now())
 	})
 	return map[string]any{}, err
 }
@@ -443,6 +507,12 @@ func (b *Bus) Export(ctx context.Context, a Actor, r Request, w io.Writer) error
 		return err
 	}
 	r.Method = OpExport
+	err := b.export(ctx, a, r, w)
+	b.adminDenied(ctx, a, r.Method, err)
+	return err
+}
+
+func (b *Bus) export(ctx context.Context, a Actor, r Request, w io.Writer) error {
 	c, err := b.adminCall(a, r)
 	if err != nil {
 		return err
@@ -450,8 +520,8 @@ func (b *Bus) Export(ctx context.Context, a Actor, r Request, w io.Writer) error
 	if err := decode(r.Body, &struct{}{}); err != nil {
 		return err
 	}
-	// One at a time: each holds a connection for minutes, and there are two
-	// for administering and for watching row security.
+	// One at a time: each holds for minutes one of the two connections that
+	// background work has.
 	if !b.exporting.TryLock() {
 		return &Error{Code: CodeBusy, Retry: time.Minute, why: "another export is running"}
 	}
@@ -465,7 +535,6 @@ func (b *Bus) Export(ctx context.Context, a Actor, r Request, w io.Writer) error
 		return err
 	}
 	if err := b.db.Export(ctx, a.Org, w); err != nil {
-		b.log.Error("an export was cut", "org", a.Org, "error", err)
 		return internal(err)
 	}
 	return nil

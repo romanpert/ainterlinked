@@ -21,9 +21,9 @@ import (
 // Config says how to reach the database: one connection string per role.
 type Config struct {
 	App, Admin string
-	// MaxConns are the everyday connections (0 = 17). One more is kept for
-	// the canary and two for administration, so a full service can still be
-	// watched and revoked.
+	// MaxConns are the everyday connections (0 = 17). Six more are kept
+	// apart: two for the canary, two for administration and two for
+	// background work, so a full service can still be watched and revoked.
 	MaxConns int
 	// Emitted is called after a transaction that wrote events, with them.
 	// It must not block.
@@ -32,7 +32,8 @@ type Config struct {
 
 // DB is the Postgres backend.
 type DB struct {
-	app, admin, watch *sql.DB
+	app, admin, work  *sql.DB
+	watch, watchAdmin *sql.DB // the canary's
 	emitted           func(string, []core.Event)
 }
 
@@ -51,7 +52,7 @@ func Open(c Config) (*DB, error) {
 		to  **sql.DB
 		dsn string
 		max int
-	}{{&d.app, c.App, c.MaxConns}, {&d.watch, c.App, 1}, {&d.admin, c.Admin, 2}} {
+	}{{&d.app, c.App, c.MaxConns}, {&d.watch, c.App, 1}, {&d.admin, c.Admin, 2}, {&d.work, c.Admin, 2}, {&d.watchAdmin, c.Admin, 1}} {
 		db, err := sql.Open("pgx", p.dsn)
 		if err != nil {
 			return nil, err
@@ -65,7 +66,9 @@ func Open(c Config) (*DB, error) {
 }
 
 // Close closes every connection.
-func (d *DB) Close() error { return errors.Join(d.app.Close(), d.watch.Close(), d.admin.Close()) }
+func (d *DB) Close() error {
+	return errors.Join(d.app.Close(), d.watch.Close(), d.admin.Close(), d.work.Close(), d.watchAdmin.Close())
+}
 
 // Read implements core.Backend.
 func (d *DB) Read(ctx context.Context, s core.Scope, fn func(context.Context, core.Tx) error) error {
@@ -80,16 +83,22 @@ func (d *DB) Write(ctx context.Context, s core.Scope, fn func(context.Context, c
 // Admin is the same database as the administration role: one organization at
 // a time, whatever its state, and all of its spaces. It isn't reachable
 // from an everyday request.
-func (d *DB) Admin() core.Backend { return adminDB{d} }
+func (d *DB) Admin() core.Backend { return adminDB{d, d.admin} }
 
-type adminDB struct{ d *DB }
+// Background is Admin for what may take long, on connections of its own.
+func (d *DB) Background() core.Backend { return adminDB{d, d.work} }
+
+type adminDB struct {
+	d  *DB
+	on *sql.DB
+}
 
 func (a adminDB) Read(ctx context.Context, s core.Scope, fn func(context.Context, core.Tx) error) error {
-	return a.d.run(ctx, a.d.admin, s, opts{readOnly: true, admin: true}, fn)
+	return a.d.run(ctx, a.on, s, opts{readOnly: true, admin: true}, fn)
 }
 
 func (a adminDB) Write(ctx context.Context, s core.Scope, fn func(context.Context, core.Tx) error) error {
-	return a.d.run(ctx, a.d.admin, s, opts{admin: true}, fn)
+	return a.d.run(ctx, a.on, s, opts{admin: true}, fn)
 }
 
 type opts struct {

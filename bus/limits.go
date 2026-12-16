@@ -11,16 +11,22 @@ import (
 // variable one of them could raise for all. They are counted by person, not
 // by execution, or opening another one would start them over.
 type Limits struct {
-	OnlinePerPerson int   `json:"en_linea_persona"`
-	Online          int   `json:"en_linea"`
-	PerPerson       int   `json:"mensajes_minuto_persona"` // with their agents
-	PerAgent        int   `json:"mensajes_minuto_agente"`
-	PerThread       int   `json:"mensajes_minuto_hilo"`
-	PerMinute       int   `json:"mensajes_minuto"`
-	StreamsPerson   int   `json:"flujos_persona"`
-	Streams         int   `json:"flujos"`
-	BytesPerson     int64 `json:"texto_persona"`
-	Bytes           int64 `json:"texto"`
+	OnlinePerPerson int `json:"en_linea_persona"`
+	Online          int `json:"en_linea"`
+	PerPerson       int `json:"mensajes_minuto_persona"` // with their agents
+	PerAgent        int `json:"mensajes_minuto_agente"`
+	PerThread       int `json:"mensajes_minuto_hilo"`
+	PerMinute       int `json:"mensajes_minuto"`
+	// A message to many is as many deliveries.
+	DeliveriesPerson int `json:"entregas_minuto_persona"`
+	Deliveries       int `json:"entregas_minuto"`
+	// Anything that writes: entering, changing state, confirming…
+	WritesPerson  int   `json:"escrituras_minuto_persona"`
+	Writes        int   `json:"escrituras_minuto"`
+	StreamsPerson int   `json:"flujos_persona"`
+	Streams       int   `json:"flujos"`
+	BytesPerson   int64 `json:"texto_persona"`
+	Bytes         int64 `json:"texto"`
 }
 
 // DefaultLimits are where an organization starts.
@@ -28,6 +34,8 @@ func DefaultLimits() Limits {
 	return Limits{
 		OnlinePerPerson: 40, Online: 200,
 		PerPerson: 60, PerAgent: 30, PerThread: 30, PerMinute: 600,
+		DeliveriesPerson: 1000, Deliveries: 6000,
+		WritesPerson: 600, Writes: 6000,
 		StreamsPerson: 5, Streams: 200,
 		BytesPerson: 250 << 20, Bytes: 1 << 30,
 	}
@@ -40,7 +48,7 @@ func parseLimits(raw []byte) (Limits, error) {
 		return l, err
 	}
 	for _, n := range []int64{int64(l.OnlinePerPerson), int64(l.Online), int64(l.PerPerson), int64(l.PerAgent), int64(l.PerThread),
-		int64(l.PerMinute), int64(l.StreamsPerson), int64(l.Streams), l.BytesPerson, l.Bytes} {
+		int64(l.PerMinute), int64(l.DeliveriesPerson), int64(l.Deliveries), int64(l.WritesPerson), int64(l.Writes), int64(l.StreamsPerson), int64(l.Streams), l.BytesPerson, l.Bytes} {
 		if n < 1 {
 			return l, badField("topes", nil)
 		}
@@ -90,9 +98,11 @@ type bucket struct {
 type charge struct {
 	key string // "org|what|who"
 	per int    // a minute
+	n   int    // how many of them
 }
 
-// take spends one from every bucket, or from none and says when to return.
+// take spends from every bucket, or from none and says when to return. Asking
+// for more than a whole minute's is asking for all of it.
 func (r *rates) take(list ...charge) time.Duration {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -114,10 +124,11 @@ func (r *rates) take(list ...charge) time.Duration {
 			b.left = min(float64(c.per), b.left+now.Sub(b.at).Minutes()*float64(c.per))
 		}
 		b.at, b.per = now, c.per
-		if b.left < 1 {
-			wait = max(wait, time.Duration((1-b.left)/float64(c.per)*float64(time.Minute)))
+		n := float64(min(c.n, c.per))
+		if b.left < n {
+			wait = max(wait, time.Duration((n-b.left)/float64(c.per)*float64(time.Minute)))
 		}
-		b.left--
+		b.left -= n
 		next[i] = b
 	}
 	if wait > 0 {
@@ -168,20 +179,24 @@ func (l *lane) fits(u use) bool {
 }
 
 // asking are those waiting who aren't event streams, which have a limit of
-// their own.
-func (l *lane) asking() (n int) {
+// their own, and how many of them are one person's.
+func (l *lane) asking(person string) (all, theirs int) {
 	for _, w := range l.waiting {
 		if w.use != looking {
-			n++
+			all++
+			if w.person == person {
+				theirs++
+			}
 		}
 	}
-	return n
+	return all, theirs
 }
 
 type waiter struct {
-	use   use
-	ready chan struct{}
-	gone  bool
+	person string
+	use    use
+	ready  chan struct{}
+	gone   bool
 }
 
 const (
@@ -190,6 +205,8 @@ const (
 	lookersPerOrg = 1 // of those three
 	// maxWaiting bounds what one organization may keep in memory.
 	maxWaiting = 200
+	// maxWaitingPerson of them may be one person's, with their agents.
+	maxWaitingPerson = 50
 	// maxWait is how long a request waits for its turn.
 	maxWait = 5 * time.Second
 )
@@ -197,18 +214,18 @@ const (
 func newGate(conns int) *gate { return &gate{free: conns, orgs: map[string]*lane{}} }
 
 // enter waits for a turn and returns what gives it back.
-func (g *gate) enter(ctx context.Context, org string, u use) (func(), error) {
+func (g *gate) enter(ctx context.Context, org, person string, u use) (func(), error) {
 	g.mu.Lock()
 	l := g.orgs[org]
 	if l == nil {
 		l = &lane{}
 		g.orgs[org] = l
 	}
-	if u != looking && l.asking() >= maxWaiting {
+	if all, theirs := l.asking(person); u != looking && (all >= maxWaiting || theirs >= maxWaitingPerson) {
 		g.mu.Unlock()
 		return nil, &Error{Code: CodeBusy, Retry: time.Second, why: "too many waiting"}
 	}
-	w := &waiter{use: u, ready: make(chan struct{})}
+	w := &waiter{person: person, use: u, ready: make(chan struct{})}
 	if len(l.waiting) == 0 {
 		g.turns = append(g.turns, org)
 	}

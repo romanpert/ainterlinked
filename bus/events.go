@@ -162,7 +162,7 @@ func (b *Bus) listen(ctx context.Context, a Actor, l *listener, since string, wa
 }
 
 func (b *Bus) eventsAfter(ctx context.Context, a Actor, since string) (Batch, error) {
-	leave, err := b.gate.enter(ctx, a.Org, looking)
+	leave, err := b.gate.enter(ctx, a.Org, a.Person, looking)
 	if err != nil {
 		return Batch{}, err
 	}

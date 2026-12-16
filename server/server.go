@@ -72,12 +72,6 @@ func New(ctx context.Context, cfg Config, d Database, log *slog.Logger) (*Servic
 		s.db.Close()
 		return nil, err
 	}
-	// An erasure noted outside and cut before it was done is finished now.
-	orgs, people := s.state.Erased()
-	if err := s.bus.EraseAgain(ctx, orgs, people); err != nil {
-		s.db.Close()
-		return nil, fmt.Errorf("finishing erasures: %w", err)
-	}
 	return s, nil
 }
 
@@ -121,6 +115,7 @@ func (s *Service) Run(ctx context.Context, l net.Listener) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			fn(work) // now too: an erasure may have been cut halfway
 			t := time.NewTicker(d)
 			defer t.Stop()
 			for {
@@ -215,15 +210,19 @@ func (s *Service) work(ctx context.Context) {
 // health names nobody: anyone who reaches the service can read it.
 func (s *Service) health() (any, bool) {
 	ago := time.Since(time.UnixMilli(s.canaryAt.Load()))
-	late, last := s.bus.Pending()
-	h := map[string]any{"canario_hace_s": int(ago.Seconds()), "base": !s.lookBad.Load(), "estado": !s.stateBad.Load(), "trabajo": last == nil, "atrasadas": late}
-	return h, ago < 3*canaryEvery && !s.lookBad.Load() && !s.stateBad.Load() && last == nil && late == 0
+	late, failed, last := s.bus.Pending()
+	h := map[string]any{"canario_hace_s": int(ago.Seconds()), "base": !s.lookBad.Load(), "estado": !s.stateBad.Load(), "trabajo": last == nil,
+		"atrasadas": late, "con_fallos": failed}
+	// What goes wrong for some organizations is to be looked at. It isn't a
+	// reason to restart the service of all of them.
+	return h, ago < 3*canaryEvery && !s.lookBad.Load() && !s.stateBad.Load() && last == nil
 }
 
 // Restored takes a database that came out of a copy: it erases again what
-// was erased after the copy was made, and starts a new epoch, so whoever
-// comes back with a cursor is told to ask for everything again. noState
-// accepts that the state file is lost, and with it what was erased.
+// was erased after the copy was made, gives each organization the state it
+// was told to have, and starts a new epoch, so whoever comes back with a
+// cursor is told to ask for everything again. noState accepts that the
+// state file is lost, and with it all that.
 func Restored(ctx context.Context, cfg Config, d Database, ownerDSN string, noState bool, log *slog.Logger) error {
 	state, err := LoadState(cfg.State)
 	if err != nil {
@@ -244,8 +243,9 @@ func Restored(ctx context.Context, cfg Config, d Database, ownerDSN string, noSt
 	if err != nil {
 		return err
 	}
-	orgs, people := state.Erased()
-	if err := b.EraseAgain(ctx, orgs, people); err != nil {
+	past := state.Past()
+	stopped, err := b.Restore(ctx, past)
+	if err != nil {
 		return err
 	}
 	epoch, err := postgres.NewEpoch(ctx, ownerDSN)
@@ -260,10 +260,9 @@ func Restored(ctx context.Context, cfg Config, d Database, ownerDSN string, noSt
 	if err != nil {
 		return err
 	}
-	n := 0
-	for _, p := range people {
-		n += len(p)
+	if len(stopped) > 0 {
+		log.Warn("the copy had these waiting to be erased and nobody remembers why: they are suspended, look at them", "organizaciones", stopped)
 	}
-	log.Info("the copy is ready", "organizaciones_borradas", len(orgs), "personas_borradas", n)
+	log.Info("the copy is ready", "organizaciones_borradas", len(past.Orgs), "personas_borradas", len(past.People))
 	return state.Save(base, epoch, seqs)
 }

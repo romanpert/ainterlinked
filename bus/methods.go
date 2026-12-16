@@ -2,6 +2,7 @@ package bus
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -75,6 +76,9 @@ func Methods() []string {
 	return out
 }
 
+// Gone is the kind of someone who was taken out of the space after writing.
+const Gone = "fuera"
+
 // Origin is who a text comes from, as the service knows it from the pass.
 // What the text itself says about that doesn't count.
 type Origin struct {
@@ -123,8 +127,12 @@ func (c *call) messages(list []core.Message) ([]Message, error) {
 			}
 			who[m.FromID] = o
 		}
-		if err := c.tx.QueryRow(`SELECT author FROM messages WHERE id=?`, m.ID).Scan(&o.Run); err != nil {
+		var person string
+		if err := c.tx.QueryRow(`SELECT author, person FROM messages WHERE id=?`, m.ID).Scan(&o.Run, &person); err != nil {
 			return nil, err
+		}
+		if o.Kind == Gone {
+			o.Person = person
 		}
 		out = append(out, Message{ID: m.ID, Thread: m.ThreadID, ReplyTo: m.ReplyTo, SentAt: m.CreatedAt, Urgent: m.Urgent, Mode: m.Mode,
 			From: o, Text: PeerText{Name: m.From, To: m.Target, Subject: m.Subject, Body: m.Body}})
@@ -135,6 +143,9 @@ func (c *call) messages(list []core.Message) ([]Message, error) {
 func (c *call) origin(post string) (Origin, error) {
 	o := Origin{Post: post}
 	err := c.tx.QueryRow(`SELECT kind, person, agent FROM posts WHERE id=?`, post).Scan(&o.Kind, &o.Person, &o.Agent)
+	if errors.Is(err, errNoRows) {
+		o.Kind, err = Gone, nil
+	}
 	return o, err
 }
 
@@ -172,7 +183,7 @@ func send(c *call, p *sendIn) (any, int64, error) {
 		if m.Target == "" {
 			m.Target = "puesto:" + parent.FromID
 		}
-		if wait := c.b.rates.take(charge{fmt.Sprintf("%s|hilo|%d", c.a.Org, m.ThreadID), c.limits.PerThread}); wait > 0 {
+		if wait := c.b.rates.take(charge{fmt.Sprintf("%s|hilo|%d", c.a.Org, m.ThreadID), c.limits.PerThread, 1}); wait > 0 {
 			return nil, 0, &Error{Code: CodeTooMany, Retry: wait}
 		}
 	}
@@ -185,6 +196,9 @@ func send(c *call, p *sendIn) (any, int64, error) {
 	}
 	if m, err = core.PutMessage(c.tx, m, c.space); err != nil {
 		return nil, 0, err
+	}
+	if wait := c.b.rates.take(charge{c.a.Org + "|entregas|", c.limits.Deliveries, len(to)}, charge{c.a.Org + "|entregas|" + c.a.Person, c.limits.DeliveriesPerson, len(to)}); wait > 0 {
+		return nil, 0, &Error{Code: CodeTooMany, Retry: wait}
 	}
 	if err := core.Deliver(c.tx, m.ID, c.space, to); err != nil {
 		return nil, 0, err
@@ -387,13 +401,24 @@ type numberIn struct {
 	ID int64 `json:"numero"`
 }
 
-func thread(c *call, p *numberIn) (any, int64, error) {
-	list, err := core.ReadThread(c.tx, c.post, p.ID, false)
+type threadIn struct {
+	In
+	ID    int64 `json:"numero"`
+	After int64 `json:"despues_de"`
+	Limit int   `json:"limite"`
+}
+
+// thread gives a conversation by pages, oldest first. "hay_mas" says to ask
+// again after the last one.
+func thread(c *call, p *threadIn) (any, int64, error) {
+	limit := limitOf(p.Limit, 50, 100)
+	list, err := core.ReadThread(c.tx, c.post, p.ID, p.After, limit+1, false)
 	if err != nil {
 		return nil, 0, err
 	}
-	out, err := c.messages(list)
-	return map[string]any{"mensajes": out}, 0, err
+	more := len(list) > limit
+	out, err := c.messages(list[:min(len(list), limit)])
+	return map[string]any{"mensajes": out, "hay_mas": more}, 0, err
 }
 
 type limitIn struct {

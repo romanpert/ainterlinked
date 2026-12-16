@@ -119,6 +119,18 @@ func TestPassesThatMustNotWork(t *testing.T) {
 	}
 }
 
+// Why a pass was refused goes to the log, where no erasure reaches.
+func TestARefusedPassDoesntTakeTheNameToTheLog(t *testing.T) {
+	for field, v := range map[string]any{"sub": "ana@correo.es", "agent": "ana@correo.es", "kind": "ana@correo.es", "spaces": []string{"ana@correo.es"}, "jti": "ana@correo.es"} {
+		c := good()
+		c[field] = v
+		_, err := keyring(t, func() time.Time { return fixed }).Verify(bustest.Sign(bustest.Key("diaria"), head, c))
+		if err == nil || strings.Contains(err.Error(), "correo") {
+			t.Errorf("%s: %v", field, err)
+		}
+	}
+}
+
 func TestMailboxesOfDifferentPeopleAreDifferent(t *testing.T) {
 	base := bus.Actor{Issuer: "core", Org: "una", Kind: bus.ExternalClient, Person: "ana", Agent: "claude-code", Run: "r", Session: "s"}
 	with := func(f func(a *bus.Actor)) string { a := base; f(&a); return a.PostIn("asm:1") }

@@ -82,7 +82,7 @@ func (e Env) send(t *testing.T, from string, replyTo int64, body string, to []co
 func (e Env) thread(box string, id int64) (string, error) {
 	var out []string
 	err := e.As(box, func(tx core.Tx) error {
-		list, err := core.ReadThread(tx, box, id, false)
+		list, err := core.ReadThread(tx, box, id, 0, 0, false)
 		for _, m := range list {
 			out = append(out, m.Body)
 		}

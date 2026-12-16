@@ -11,7 +11,7 @@ import (
 // Due lists organizations with background work waiting. Only their names:
 // the work itself is done one by one, under row security.
 func (d *DB) Due(ctx context.Context, now time.Time) ([]string, error) {
-	rows, err := d.admin.QueryContext(ctx, `SELECT org FROM bus.due($1)`, now.UnixMilli())
+	rows, err := d.work.QueryContext(ctx, `SELECT org FROM bus.due($1)`, now.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -30,7 +30,7 @@ func (d *DB) Due(ctx context.Context, now time.Time) ([]string, error) {
 // Sequences is the last event number of each organization, to be kept
 // outside the database: going backwards gives away a restored copy.
 func (d *DB) Sequences(ctx context.Context) (map[string]int64, error) {
-	rows, err := d.admin.QueryContext(ctx, `SELECT org, seq FROM bus.sequences()`)
+	rows, err := d.work.QueryContext(ctx, `SELECT org, seq FROM bus.sequences()`)
 	if err != nil {
 		return nil, err
 	}

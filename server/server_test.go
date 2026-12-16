@@ -492,6 +492,9 @@ func TestARestoredCopyDoesntBringBackTheErased(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if p := state.Past(); len(p.People) != 1 || len(state.Pending().People) != 0 {
+		t.Errorf("noted: %+v", p)
+	}
 	if err := state.OrgErased("otra", time.Now()); err != nil { // as Work does a day later
 		t.Fatal(err)
 	}
@@ -560,9 +563,14 @@ func TestAnErasureCutHalfwayIsFinished(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a := again.admin("una", bus.OpSuspend, `{}`); a.code() != string(bus.CodeNotFound) {
-		t.Errorf("it is still there: %+v", a)
+	var a reply
+	for range 50 { // it is done while it serves the others
+		if a = again.admin("una", bus.OpSuspend, `{}`); a.code() == string(bus.CodeNotFound) {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
+	t.Errorf("it is still there: %+v", a)
 }
 
 func TestTheStateFileIsWrittenWholeOrNotAtAll(t *testing.T) {
@@ -581,8 +589,8 @@ func TestTheStateFileIsWrittenWholeOrNotAtAll(t *testing.T) {
 	if err := s.PersonErased("una", "bea", time.Now()); err == nil {
 		t.Error("it says it wrote what it couldn't")
 	}
-	if _, people := s.Erased(); len(people["una"]) != 1 {
-		t.Errorf("in memory it counts as done: %v", people)
+	if people := s.Past().People; len(people) != 1 {
+		t.Errorf("in memory it counts as noted: %v", people)
 	}
 	again, err := LoadState(filepath.Join(dir, "estado.json"))
 	if err != nil {

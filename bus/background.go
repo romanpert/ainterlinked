@@ -20,38 +20,63 @@ const (
 	keepRevoked = 24 * time.Hour
 )
 
-// alarm is what Health reports about background work.
+// alarm is what Health reports about background work, and which
+// organizations have to wait after failing.
 type alarm struct {
 	mu      sync.Mutex
 	late    int
 	lastErr error
-	at      time.Time
+	failed  map[string]backoff
+}
+
+type backoff struct {
+	next time.Time
+	wait time.Duration
+}
+
+// attempt does something for one organization. One that fails is left for
+// later, each time longer, so it doesn't take the time of the rest.
+func (b *Bus) attempt(org string, fn func() error) {
+	b.alarm.mu.Lock()
+	f, failed := b.alarm.failed[org]
+	b.alarm.mu.Unlock()
+	if failed && b.now().Before(f.next) {
+		return
+	}
+	err := fn()
+	b.alarm.mu.Lock()
+	defer b.alarm.mu.Unlock()
+	if err == nil {
+		delete(b.alarm.failed, org)
+		return
+	}
+	if b.alarm.failed == nil {
+		b.alarm.failed = map[string]backoff{}
+	}
+	wait := min(max(2*f.wait, time.Minute), time.Hour)
+	b.alarm.failed[org] = backoff{b.now().Add(wait), wait}
+	b.log.Error("background work failed", "org", org, "reintento", wait.String(), "error", err)
 }
 
 // Work does what is due: saves signs of life, says who left, forgets what is
 // past its time and finishes erasures, one organization at a time. Call it
-// every few seconds.
+// every minute. It fails only when it couldn't know what there is to do: what
+// fails for one organization is that organization's (Pending).
 func (b *Bus) Work(ctx context.Context) error {
-	var errs []error
 	for _, org := range b.seen.orgs() {
 		if err := b.saveSeen(ctx, org); err != nil {
-			errs = append(errs, wrapf("%s: %w", org, err))
+			b.log.Error("signs of life weren't saved", "org", org, "error", err)
 		}
 	}
+	b.finish(ctx)
 	due, err := b.db.Due(ctx, b.now())
-	if err != nil {
-		errs = append(errs, err)
-	}
 	for _, org := range due {
-		if err := b.tend(ctx, org); err != nil {
-			errs = append(errs, wrapf("%s: %w", org, err))
-		}
+		b.attempt(org, func() error { return b.tend(ctx, org) })
 	}
-	late, err := b.db.Due(ctx, b.now().Add(-time.Hour))
-	errs = append(errs, err)
-	err = errors.Join(errs...)
+	late, err2 := b.db.Due(ctx, b.now().Add(-time.Hour))
+	err = errors.Join(err, err2)
 	b.alarm.mu.Lock()
-	b.alarm.late, b.alarm.lastErr, b.alarm.at = len(late), err, b.now()
+	b.alarm.late, b.alarm.lastErr = len(late), err
 	b.alarm.mu.Unlock()
 	if len(late) > 0 {
 		b.log.Error("background work is an hour late", "organizaciones", len(late))
@@ -59,17 +84,17 @@ func (b *Bus) Work(ctx context.Context) error {
 	return err
 }
 
-// Pending reports organizations whose background work is an hour late, and
-// the last thing that went wrong with it.
-func (b *Bus) Pending() (late int, last error) {
+// Pending reports how many organizations have their background work an hour
+// late, how many failed the last time, and whether it can be done at all.
+func (b *Bus) Pending() (late, failed int, last error) {
 	b.alarm.mu.Lock()
 	defer b.alarm.mu.Unlock()
-	return b.alarm.late, b.alarm.lastErr
+	return b.alarm.late, len(b.alarm.failed), b.alarm.lastErr
 }
 
 func (b *Bus) saveSeen(ctx context.Context, org string) error {
 	list := b.seen.drain(org)
-	err := b.db.Admin().Write(ctx, core.Scope{Org: org}, func(_ context.Context, tx core.Tx) error {
+	err := b.db.Background().Write(ctx, core.Scope{Org: org}, func(_ context.Context, tx core.Tx) error {
 		for run, at := range list {
 			if _, err := tx.Exec(`UPDATE presence SET last_seen=greatest(last_seen,?) WHERE run_id=?`, at, run); err != nil {
 				return err
@@ -87,7 +112,7 @@ func (b *Bus) saveSeen(ctx context.Context, org string) error {
 func (b *Bus) tend(ctx context.Context, org string) error {
 	now := b.now()
 	var erase bool
-	err := b.db.Admin().Write(ctx, core.Scope{Org: org}, func(_ context.Context, tx core.Tx) error {
+	err := b.db.Background().Write(ctx, core.Scope{Org: org}, func(_ context.Context, tx core.Tx) error {
 		var state string
 		var deleteAt int64
 		err := tx.QueryRow(`SELECT state, delete_at FROM orgs`).Scan(&state, &deleteAt)
@@ -104,8 +129,12 @@ func (b *Bus) tend(ctx context.Context, org string) error {
 		if err != nil {
 			return err
 		}
-		if err := forgetOld(tx, now); err != nil {
+		more, err := forgetOld(tx, now)
+		if err != nil {
 			return err
+		}
+		if more {
+			next = now.UnixMilli()
 		}
 		if state == "deleting" {
 			next = min(next, deleteAt)
@@ -161,30 +190,50 @@ func (b *Bus) sayWhoLeft(tx core.Tx, org string, now time.Time) (next int64, err
 	return next, nil
 }
 
+// oldRows are what is past its time, by table. No more than oldBatch of each
+// at once: after a long stop the rest waits for the next round.
+var oldRows = []struct {
+	table, where string
+	keep         time.Duration
+}{
+	{"events", `ts<?`, keepRead},
+	{"receipts", `read_at>0 AND read_at<?`, keepRead},
+	{"receipts", `read_at=0 AND message_id IN (SELECT id FROM messages WHERE created_at<?)`, keepUnread},
+	{"messages", `created_at<? AND NOT EXISTS (SELECT 1 FROM receipts r WHERE r.message_id=messages.id)`, keepRead},
+	{"handovers", `created_at<?`, keepNotes},
+	{"presence", `online=0 AND last_seen<?`, keepRead},
+	{"retries", `created_at<?`, keepRetries},
+	{"audit", `ts<?`, keepAudit},
+	{"revocations", `before<?`, keepRevoked},
+	{"spent", `exp<?`, time.Hour},
+}
+
+const oldBatch = 5000
+
 // forgetOld drops what is past its time and counts the text that is left.
-func forgetOld(tx core.Tx, now time.Time) error {
-	ago := func(d time.Duration) int64 { return now.Add(-d).UnixMilli() }
-	for _, q := range []struct {
-		sql  string
-		args []any
-	}{
-		{`UPDATE orgs SET purged_events=greatest(purged_events, (SELECT coalesce(max(id),0) FROM events WHERE ts<?))`, []any{ago(keepRead)}},
-		{`DELETE FROM events WHERE ts<?`, []any{ago(keepRead)}},
-		{`DELETE FROM receipts WHERE read_at>0 AND read_at<?`, []any{ago(keepRead)}},
-		{`DELETE FROM receipts r USING messages m WHERE m.id=r.message_id AND r.read_at=0 AND m.created_at<?`, []any{ago(keepUnread)}},
-		{`DELETE FROM messages m WHERE m.created_at<? AND NOT EXISTS (SELECT 1 FROM receipts r WHERE r.message_id=m.id)`, []any{ago(keepRead)}},
-		{`DELETE FROM handovers WHERE created_at<?`, []any{ago(keepNotes)}},
-		{`DELETE FROM presence WHERE online=0 AND last_seen<?`, []any{ago(keepRead)}},
-		{`DELETE FROM retries WHERE created_at<?`, []any{ago(keepRetries)}},
-		{`DELETE FROM audit WHERE ts<?`, []any{ago(keepAudit)}},
-		{`DELETE FROM revocations WHERE before<?`, []any{ago(keepRevoked)}},
-		{`DELETE FROM spent WHERE exp<?`, []any{ago(time.Hour)}},
-		{`UPDATE usage u SET bytes = (SELECT coalesce(sum(octet_length(body)+octet_length(subject)),0) FROM messages m WHERE m.person=u.person)
-			+ (SELECT coalesce(sum(octet_length(body)),0) FROM handovers h WHERE h.person=u.person)`, nil},
-	} {
-		if _, err := tx.Exec(q.sql, q.args...); err != nil {
-			return err
+// more says there was too much for one go.
+func forgetOld(tx core.Tx, now time.Time) (more bool, err error) {
+	if _, err := tx.Exec(`UPDATE orgs SET purged_events=greatest(purged_events, (SELECT coalesce(max(id),0) FROM events WHERE ts<?))`, now.Add(-keepRead).UnixMilli()); err != nil {
+		return false, err
+	}
+	var text int64
+	for _, o := range oldRows {
+		res, err := tx.Exec(`DELETE FROM `+o.table+` WHERE ctid IN (SELECT ctid FROM `+o.table+` WHERE `+o.where+` LIMIT ?)`, now.Add(-o.keep).UnixMilli(), oldBatch)
+		if err != nil {
+			return false, wrapf("%s: %w", o.table, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+		more = more || n == oldBatch
+		if o.table == "messages" || o.table == "handovers" {
+			text += n
 		}
 	}
-	return nil
+	if text > 0 {
+		_, err = tx.Exec(`UPDATE usage u SET bytes = (SELECT coalesce(sum(octet_length(body)+octet_length(subject)),0) FROM messages m WHERE m.person=u.person)
+			+ (SELECT coalesce(sum(octet_length(body)),0) FROM handovers h WHERE h.person=u.person)`)
+	}
+	return more, err
 }

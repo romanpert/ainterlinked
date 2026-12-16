@@ -2,6 +2,9 @@ package bus
 
 import (
 	"context"
+	"errors"
+	"io"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,7 +18,7 @@ func TestABusyOrganizationMakesOnlyItselfWait(t *testing.T) {
 	enter := func(org string, u use) (func(), bool) {
 		c, stop := context.WithTimeout(ctx, 100*time.Millisecond)
 		defer stop()
-		f, err := g.enter(c, org, u)
+		f, err := g.enter(c, org, "ana", u)
 		return f, err == nil
 	}
 	for range readersPerOrg {
@@ -54,7 +57,7 @@ func TestABusyOrganizationMakesOnlyItselfWait(t *testing.T) {
 func TestTurnsGoRoundOrganizations(t *testing.T) {
 	g := newGate(1)
 	ctx := context.Background()
-	hold, err := g.enter(ctx, "x", reading)
+	hold, err := g.enter(ctx, "x", "ana", reading)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +68,7 @@ func TestTurnsGoRoundOrganizations(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			f, err := g.enter(ctx, org, reading)
+			f, err := g.enter(ctx, org, "ana", reading)
 			if err != nil {
 				t.Error(err)
 				return
@@ -101,7 +104,7 @@ func TestTheGateHoldsUnderLoad(t *testing.T) {
 				go func() { time.Sleep(time.Millisecond); stop() }()
 			}
 			defer stop()
-			f, err := g.enter(ctx, string(rune('a'+i%5)), use(i%3))
+			f, err := g.enter(ctx, string(rune('a'+i%5)), string(rune('a'+i%30)), use(i%3))
 			if err != nil {
 				return
 			}
@@ -125,7 +128,7 @@ func TestTheGateHoldsUnderLoad(t *testing.T) {
 func TestBucketsRefillAndChargeAllOrNone(t *testing.T) {
 	now := time.Now()
 	r := &rates{now: func() time.Time { return now }}
-	a, b := charge{"a", 2}, charge{"b", 1}
+	a, b := charge{"a", 2, 1}, charge{"b", 1, 1}
 	if r.take(a, b) != 0 {
 		t.Fatal("the first one doesn't fit")
 	}
@@ -149,7 +152,7 @@ func TestBucketsRefillAndChargeAllOrNone(t *testing.T) {
 func TestAskingGoesBeforeStreams(t *testing.T) {
 	g := newGate(17)
 	ctx := context.Background()
-	hold, err := g.enter(ctx, "una", looking)
+	hold, err := g.enter(ctx, "una", "ana", looking)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +160,7 @@ func TestAskingGoesBeforeStreams(t *testing.T) {
 	var wg sync.WaitGroup
 	for range maxWaiting + 10 {
 		wg.Add(1)
-		go func() { defer wg.Done(); _, _ = g.enter(c, "una", looking) }()
+		go func() { defer wg.Done(); _, _ = g.enter(c, "una", "ana", looking) }()
 	}
 	for {
 		g.mu.Lock()
@@ -170,7 +173,7 @@ func TestAskingGoesBeforeStreams(t *testing.T) {
 	}
 	quick, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
-	leave, err := g.enter(quick, "una", reading)
+	leave, err := g.enter(quick, "una", "ana", reading)
 	if err != nil {
 		t.Fatalf("someone asking waits behind the streams: %v", err)
 	}
@@ -178,4 +181,79 @@ func TestAskingGoesBeforeStreams(t *testing.T) {
 	stop()
 	wg.Wait()
 	hold()
+}
+
+// One person's runaway agent fills its own share of the line, not all of it.
+func TestOnePersonDoesntFillTheLine(t *testing.T) {
+	g := newGate(17)
+	ctx := context.Background()
+	hold, err := g.enter(ctx, "una", "ana", writing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, stop := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	var refused atomic.Int64
+	for range maxWaiting {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := g.enter(c, "una", "ana", writing); CodeOf(err) == CodeBusy && err != nil {
+				refused.Add(1)
+			}
+		}()
+	}
+	for refused.Load() < maxWaiting-maxWaitingPerson {
+		time.Sleep(time.Millisecond)
+	}
+	waits := make(chan error, 1)
+	quick, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	go func() { _, err := g.enter(quick, "una", "bea", writing); waits <- err }()
+	if err := <-waits; CodeOf(err) == CodeBusy && errors.As(err, new(*Error)) {
+		t.Errorf("there is no room in the line for bea: %v", err)
+	}
+	stop()
+	wg.Wait()
+	hold()
+}
+
+func TestManyAtOnceCostAsMany(t *testing.T) {
+	now := time.Now()
+	r := &rates{now: func() time.Time { return now }}
+	if r.take(charge{"a", 10, 8}) != 0 || r.take(charge{"a", 10, 3}) == 0 || r.take(charge{"a", 10, 2}) != 0 {
+		t.Fatal("ten a minute aren't ten")
+	}
+	if r.take(charge{"b", 10, 500}) != 0 { // or it could never be sent
+		t.Fatal("one bigger than a minute's doesn't fit in an empty one")
+	}
+	if r.take(charge{"b", 10, 1}) == 0 {
+		t.Fatal("it cost less than it is")
+	}
+}
+
+// What fails for one organization waits, longer each time, and doesn't take
+// the turn of the rest.
+func TestAFailingOrganizationIsLeftForLater(t *testing.T) {
+	now := time.Now()
+	b := &Bus{now: func() time.Time { return now }, log: slog.New(slog.NewTextHandler(io.Discard, nil)), ledger: noLedger{}}
+	tries := 0
+	bad := func() error { tries++; return errors.New("no") }
+	for range 30 { // half an hour, a round a minute
+		b.attempt("mala", bad)
+		now = now.Add(time.Minute)
+	}
+	if tries < 3 || tries > 6 {
+		t.Errorf("tried %d times in 30 rounds", tries)
+	}
+	ran := false
+	b.attempt("buena", func() error { ran = true; return nil })
+	if _, failed, last := b.Pending(); !ran || failed != 1 || last != nil {
+		t.Errorf("ran %v, %d failed, %v", ran, failed, last)
+	}
+	now = now.Add(time.Hour)
+	b.attempt("mala", func() error { return nil })
+	if _, failed, _ := b.Pending(); failed != 0 {
+		t.Error("it worked and still counts as failed")
+	}
 }

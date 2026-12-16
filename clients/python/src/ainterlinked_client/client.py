@@ -201,8 +201,10 @@ class Sala:
         """Tu correo. Mirarlo no lo marca leído: eso es `confirmar`."""
         return [Mensaje.de(m) for m in (await self._pide("buzon", despues_de=despues_de, leidos=leidos, limite=limite))["mensajes"]]
 
-    async def hilo(self, numero: int) -> list[Mensaje]:
-        return [Mensaje.de(m) for m in (await self._pide("hilo", numero=numero))["mensajes"]]
+    async def hilo(self, numero: int, *, despues_de: int = 0, limite: int = 0) -> list[Mensaje]:
+        """Una conversación, del más antiguo al más nuevo: 50 de una vez (100
+        como mucho). Para seguir, `despues_de` el último."""
+        return [Mensaje.de(m) for m in (await self._pide("hilo", numero=numero, despues_de=despues_de, limite=limite))["mensajes"]]
 
     async def hilos(self, limite: int = 0) -> list[Hilo]:
         return [Hilo.de(h) for h in (await self._pide("hilos", limite=limite))["hilos"]]
@@ -279,7 +281,13 @@ class Administracion:
         await self._pide("org.anular_borrado", org)
 
     async def borrar_persona(self, org: str, persona: str) -> dict:
+        """La deja fuera ya. Si es mucho, contesta «pendiente» y acaba solo."""
         return await self._pide("persona.borrar", org, persona=persona)
+
+    async def sacar_de_espacio(self, org: str, persona: str, espacio: str) -> None:
+        """Hay que llamarlo al quitarle a alguien un espacio: cierra sus
+        buzones allí. Si vuelve, entra como nuevo y no ve lo de en medio."""
+        await self._pide("espacio.sacar", org, persona=persona, espacio=espacio)
 
     async def readmitir_persona(self, org: str, persona: str) -> None:
         await self._pide("persona.readmitir", org, persona=persona)

@@ -161,6 +161,7 @@ CREATE TABLE bus.events(
 );
 CREATE INDEX events_age ON bus.events(org_id, ts);
 CREATE INDEX events_person ON bus.events(org_id, person);
+CREATE INDEX events_to ON bus.events(org_id, to_id) WHERE to_id <> '';
 
 -- A retried write gives back the number of the first one.
 CREATE TABLE bus.retries(

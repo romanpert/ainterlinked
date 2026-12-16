@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -45,91 +45,160 @@ var holds = map[string]string{
 	"revocations.kind": "none", "revocations.before": "none", "spent.jti": "none", "spent.exp": "none", "tombstones.at": "none",
 }
 
-// erasePerson removes a person from an organization and says how much.
-func erasePerson(tx core.Tx, person string) (map[string]int64, error) {
-	ids, err := addresses(tx, person)
+// personRows says which rows of each table go with a person, in order: what
+// is found through their mailboxes before the mailboxes. Receipts of what
+// they sent go with the messages, by foreign key.
+var personRows = []struct {
+	table, where string
+	args         int
+}{
+	{"receipts", `agent_id IN (SELECT id FROM posts WHERE person=?)`, 1},
+	{"events", `person=? OR to_id<>'' AND to_id IN (SELECT id FROM posts WHERE person=?)`, 2},
+	{"messages", `person=?`, 1},
+	{"handovers", `person=?`, 1},
+	{"subscriptions", `agent_id IN (SELECT id FROM posts WHERE person=?)`, 1},
+	{"prefs", `agent_id IN (SELECT id FROM posts WHERE person=?)`, 1},
+	{"presence", `person=?`, 1},
+	{"posts", `person=?`, 1},
+	{"retries", `person=?`, 1},
+	{"usage", `person=?`, 1},
+	{"audit", `person=?`, 1}, // kept, without saying whose
+}
+
+// erasePerson removes a person from an organization, in batches, and says
+// how much. They must be shut out already. It can be cut and started again.
+func (b *Bus) erasePerson(ctx context.Context, org, person string) (map[string]int64, error) {
+	rows := map[string]int64{}
+	names := map[string]bool{person: true}
+	gone := false
+	err := b.db.Background().Read(ctx, core.Scope{Org: org}, func(_ context.Context, tx core.Tx) error {
+		s, err := stateOf(tx)
+		if gone = s == ""; err != nil || gone {
+			return err
+		}
+		return addresses(tx, person, names)
+	})
 	if err != nil {
 		return nil, err
 	}
-	var b [6]byte
-	_, _ = rand.Read(b[:])
-	alias := "borrada:" + hex.EncodeToString(b[:]) // says they are one person, not which
-	rows := map[string]int64{}
-	do := func(what, query string, args ...any) error {
-		res, err := tx.Exec(query, args...)
-		if err != nil {
-			return fmt.Errorf("%s: %w", what, err)
+	if gone { // and everyone in it
+		return rows, b.ledger.PersonDone(org, person)
+	}
+	// Where someone else wrote to them, while their mailboxes still say
+	// which names to look for, and once more for what was sent meanwhile.
+	last, err := b.forgetNames(ctx, org, names, 0, rows)
+	if err != nil {
+		return nil, err
+	}
+	var r [6]byte
+	_, _ = rand.Read(r[:])
+	alias := "borrada:" + hex.EncodeToString(r[:]) // says they are one person, not which
+	for _, t := range personRows {
+		some := ` WHERE ctid IN (SELECT ctid FROM ` + t.table + ` WHERE ` + t.where + ` LIMIT ?)`
+		args := append(slices.Repeat([]any{person}, t.args), eraseBatch)
+		q := `DELETE FROM ` + t.table + some
+		if t.table == "audit" {
+			q, args = `UPDATE audit SET person=?, run='', sid_hash=''`+some, append([]any{alias}, args...)
 		}
-		n, err := res.RowsAffected()
+		if err := b.inBatches(ctx, org, t.table, rows, q, args...); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := b.forgetNames(ctx, org, names, last, rows); err != nil {
+		return nil, err
+	}
+	err = b.db.Background().Write(ctx, core.Scope{Org: org}, func(_ context.Context, tx core.Tx) error {
+		return adminLog(tx, b.now(), "persona.borrada", Actor{Org: org, Issuer: "ainterlinked", Person: "ainterlinked"}, map[string]any{"filas": rows})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return rows, b.ledger.PersonDone(org, person)
+}
+
+// inBatches repeats a statement that takes at most eraseBatch rows, each
+// time in a transaction of its own, until there are none left.
+func (b *Bus) inBatches(ctx context.Context, org, what string, rows map[string]int64, query string, args ...any) error {
+	for {
+		var n int64
+		err := b.db.Background().Write(ctx, core.Scope{Org: org}, func(_ context.Context, tx core.Tx) error {
+			res, err := tx.Exec(query, args...)
+			if err != nil {
+				return err
+			}
+			n, err = res.RowsAffected()
+			return err
+		})
+		if err != nil {
+			return wrapf("erasing %s: %w", what, err)
+		}
 		rows[what] += n
+		if n < int64(eraseBatch) {
+			return nil
+		}
+	}
+}
+
+// addresses adds the names by which others wrote to a person: their
+// mailboxes and their executions.
+func addresses(tx core.Tx, person string, names map[string]bool) error {
+	rows, err := tx.Query(`SELECT id FROM posts WHERE person=? UNION SELECT run_id FROM presence WHERE person=?`, person, person)
+	if err != nil {
 		return err
 	}
-	for _, q := range []struct {
-		what, sql string
-		args      []any
-	}{
-		{"receipts", `DELETE FROM receipts WHERE agent_id IN (SELECT id FROM posts WHERE person=?) OR sender_id IN (SELECT id FROM posts WHERE person=?)`, []any{person, person}},
-		{"events", `DELETE FROM events WHERE person=? OR agent_id IN (SELECT id FROM posts WHERE person=?) OR to_id IN (SELECT id FROM posts WHERE person=?)`, []any{person, person, person}},
-		{"messages", `DELETE FROM messages WHERE person=?`, []any{person}},
-		{"handovers", `DELETE FROM handovers WHERE person=?`, []any{person}},
-		{"subscriptions", `DELETE FROM subscriptions WHERE agent_id IN (SELECT id FROM posts WHERE person=?)`, []any{person}},
-		{"prefs", `DELETE FROM prefs WHERE agent_id IN (SELECT id FROM posts WHERE person=?)`, []any{person}},
-		{"presence", `DELETE FROM presence WHERE person=?`, []any{person}},
-		{"posts", `DELETE FROM posts WHERE person=?`, []any{person}},
-		{"retries", `DELETE FROM retries WHERE person=?`, []any{person}},
-		{"usage", `DELETE FROM usage WHERE person=?`, []any{person}},
-		{"audit", `UPDATE audit SET person=?, run='', sid_hash='' WHERE person=?`, []any{alias, person}},
-	} {
-		if err := do(q.what, q.sql, q.args...); err != nil {
-			return nil, err
-		}
-	}
-	// Where someone else wrote to them. Whole addresses only: "ana" is also
-	// inside "mariana" and "agente:analista".
-	list, err := targets(tx)
-	if err != nil {
-		return nil, err
-	}
-	for _, target := range list {
-		if without := forgetAddress(target, ids); without != target {
-			if err := do("addresses", `UPDATE messages SET target=? WHERE target=?`, without, target); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return rows, nil
-}
-
-// addresses are the names by which others wrote to a person: their own
-// identifier, their mailboxes and their executions.
-func addresses(tx core.Tx, person string) (map[string]bool, error) {
-	list, err := column(tx, `SELECT id FROM posts WHERE person=? UNION SELECT run_id FROM presence WHERE person=?`, person, person)
-	out := map[string]bool{person: true}
-	for _, id := range list {
-		out[id] = true
-	}
-	return out, err
-}
-
-func targets(tx core.Tx) ([]string, error) {
-	return column(tx, `SELECT DISTINCT target FROM messages WHERE target<>'*'`)
-}
-
-func column(tx core.Tx, query string, args ...any) ([]string, error) {
-	rows, err := tx.Query(query, args...)
-	if err != nil {
-		return nil, err
-	}
 	defer rows.Close()
-	var out []string
 	for rows.Next() {
-		var v string
-		if err := rows.Scan(&v); err != nil {
-			return nil, err
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return err
 		}
-		out = append(out, v)
+		names[id] = true
 	}
-	return out, rows.Err()
+	return rows.Err()
+}
+
+// forgetNames takes names out of the addresses of the messages after one,
+// and returns the last it looked at. Whole addresses only: "ana" is also
+// inside "mariana" and "agente:analista".
+func (b *Bus) forgetNames(ctx context.Context, org string, names map[string]bool, after int64, count map[string]int64) (int64, error) {
+	for {
+		n := 0
+		err := b.db.Background().Write(ctx, core.Scope{Org: org}, func(_ context.Context, tx core.Tx) error {
+			rows, err := tx.Query(`SELECT id, target FROM messages WHERE id>? ORDER BY id LIMIT ?`, after, eraseBatch)
+			if err != nil {
+				return err
+			}
+			change := map[int64]string{}
+			for rows.Next() {
+				var target string
+				if err := rows.Scan(&after, &target); err != nil {
+					rows.Close()
+					return err
+				}
+				n++
+				if without := forgetAddress(target, names); without != target {
+					change[after] = without
+				}
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			for id, target := range change {
+				if _, err := tx.Exec(`UPDATE messages SET target=? WHERE id=?`, target, id); err != nil {
+					return err
+				}
+			}
+			count["addresses"] += int64(len(change))
+			return nil
+		})
+		if err != nil {
+			return 0, wrapf("addresses: %w", err)
+		}
+		if n < eraseBatch {
+			return after, nil
+		}
+	}
 }
 
 // forgetAddress takes the erased names out of a message's address (see
@@ -156,40 +225,31 @@ func forgetAddress(target string, names map[string]bool) string {
 var orgTables = []string{"receipts", "events", "messages", "handovers", "subscriptions", "prefs", "presence", "posts", "retries", "usage",
 	"revocations", "erased", "spent", "audit"}
 
-const eraseBatch = 5000
+var eraseBatch = 1000
 
 // erase removes an organization for good, in batches, and checks that
 // nothing is left. It can be cut and started again.
 func (b *Bus) erase(ctx context.Context, org string) error {
 	now := b.now()
-	if b.ledger != nil {
-		if err := b.ledger.OrgErased(org, now); err != nil {
+	scope := core.Scope{Org: org}
+	var state string
+	err := b.db.Background().Read(ctx, scope, func(_ context.Context, tx core.Tx) (err error) { state, err = stateOf(tx); return err })
+	if err != nil {
+		return err
+	}
+	if state == "" { // done already, and its receipt is the one of that day
+		return b.ledger.OrgDone(org)
+	}
+	if err := b.ledger.OrgErased(org, now); err != nil {
+		return err
+	}
+	rows := map[string]int64{}
+	for _, t := range orgTables {
+		if err := b.inBatches(ctx, org, t, rows, `DELETE FROM `+t+` WHERE ctid IN (SELECT ctid FROM `+t+` LIMIT ?)`, eraseBatch); err != nil {
 			return err
 		}
 	}
-	scope := core.Scope{Org: org}
-	rows := map[string]int64{}
-	for _, t := range orgTables {
-		for {
-			var n int64
-			err := b.db.Admin().Write(ctx, scope, func(_ context.Context, tx core.Tx) error {
-				res, err := tx.Exec(`DELETE FROM `+t+` WHERE ctid IN (SELECT ctid FROM `+t+` LIMIT ?)`, eraseBatch)
-				if err != nil {
-					return err
-				}
-				n, err = res.RowsAffected()
-				return err
-			})
-			if err != nil {
-				return wrapf("erasing %s: %w", t, err)
-			}
-			rows[t] += n
-			if n < eraseBatch {
-				break
-			}
-		}
-	}
-	return b.db.Admin().Write(ctx, scope, func(_ context.Context, tx core.Tx) error {
+	err = b.db.Background().Write(ctx, scope, func(_ context.Context, tx core.Tx) error {
 		left, err := count(tx, orgTables)
 		if err != nil {
 			return err
@@ -209,6 +269,10 @@ func (b *Bus) erase(ctx context.Context, org string) error {
 		}
 		return adminLog(tx, now, "org.borrada", Actor{Org: org, Issuer: "ainterlinked", Person: "ainterlinked"}, r)
 	})
+	if err != nil {
+		return err
+	}
+	return b.ledger.OrgDone(org)
 }
 
 func tombstone(tx core.Tx, now time.Time) error {
@@ -227,34 +291,4 @@ func count(tx core.Querier, tables []string) (n int64, err error) {
 	}
 	err = tx.QueryRow(`SELECT ` + strings.Join(parts, "+")).Scan(&n)
 	return n, err
-}
-
-// EraseAgain repeats on a restored copy what was erased after it was made.
-// An organization or person that isn't there is already erased.
-func (b *Bus) EraseAgain(ctx context.Context, orgs []string, people map[string][]string) error {
-	for _, org := range orgs {
-		if err := b.erase(ctx, org); err != nil {
-			return wrapf("%s: %w", org, err)
-		}
-	}
-	for org, list := range people {
-		err := b.db.Admin().Write(ctx, core.Scope{Org: org}, func(_ context.Context, tx core.Tx) error {
-			if s, err := stateOf(tx); err != nil || s == "" {
-				return err
-			}
-			for _, person := range list {
-				if err := shutOut(tx, person, b.now()); err != nil {
-					return err
-				}
-				if _, err := erasePerson(tx, person); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			return wrapf("%s: %w", org, err)
-		}
-	}
-	return nil
 }

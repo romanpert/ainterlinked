@@ -208,9 +208,11 @@ func (k *Keyring) Verify(pass string) (Actor, error) {
 	if !slices.Contains(key.Orgs, "*") && !slices.Contains(key.Orgs, c.Org) {
 		return Actor{}, badPass("%q can't speak for %q", c.Iss, c.Org)
 	}
-	for _, v := range append([]string{c.Org, c.Sub, c.Jti}, c.Spaces...) {
-		if !validRef.MatchString(v) {
-			return Actor{}, badPass("%q isn't a valid identifier", v)
+	// Which field, and not what it says: a person badly translated by the
+	// issuer may be an e-mail address, and this goes to the log.
+	for _, f := range [][2]string{{"org", c.Org}, {"sub", c.Sub}, {"jti", c.Jti}} {
+		if !validRef.MatchString(f[1]) {
+			return Actor{}, badPass("%s isn't a valid identifier", f[0])
 		}
 	}
 	if len(c.Caps) == 0 {
@@ -235,7 +237,7 @@ func (a Actor) check() error {
 		return badPass("issuer, organization and person are needed")
 	}
 	if a.Agent != "" && (!validRef.MatchString(a.Agent) || strings.ContainsAny(a.Agent, "/+")) {
-		return badPass("agent %q", a.Agent)
+		return badPass("agent isn't a valid identifier")
 	}
 	if len(a.Run) > 200 || len(a.Session) > 500 {
 		return badPass("run or session too long")
@@ -254,7 +256,7 @@ func (a Actor) check() error {
 			return badPass("a person is not an agent")
 		}
 	default:
-		return badPass("kind %q", a.Kind)
+		return badPass("unknown kind")
 	}
 	if a.Admin {
 		if len(a.Spaces) > 0 || len(a.Caps) != 1 || len(a.Digest) != sha256.Size*2 {
@@ -267,7 +269,7 @@ func (a Actor) check() error {
 	}
 	for _, s := range a.Spaces {
 		if !validRef.MatchString(s) {
-			return badPass("space %q", s)
+			return badPass("a space isn't a valid identifier")
 		}
 	}
 	return nil

@@ -19,6 +19,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	bus.InBatchesOf(2) // so every erasure takes several
 	code := m.Run()
 	pgtest.Drop()
 	os.Exit(code)
@@ -306,6 +307,50 @@ func TestLimitsAreByPersonAndOrganization(t *testing.T) {
 		_, err := w.Do("una", bus.OpLimits, bad)
 		wantCode(t, bad, err, bus.CodeBadInput)
 	}
+}
+
+// Everything that writes has a limit, and a message to many costs as many.
+func TestWritingHasALimitWhateverItIs(t *testing.T) {
+	w := New(t, bus.Options{})
+	w.Org("una")
+	if _, err := w.Do("una", bus.OpLimits, `{"topes":{"escrituras_minuto_persona":5,"entregas_minuto_persona":3}}`); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"bea", "eva"} {
+		w.Who("una", "persona", p, "", "asm:1").Enter(p)
+	}
+	ana := w.Who("una", "agente", "ana", "a", "asm:1").Enter("A")
+	ana.Send("*", "a las dos")
+	_, err := ana.Try("enviar", Args{"a": "*", "cuerpo": "otra vez a las dos"})
+	wantCode(t, "four deliveries of three", err, bus.CodeTooMany)
+	ana.Send("persona:bea", "una cabe")
+	ana.Call("estado", Args{"estado": "working"})
+	_, err = ana.Try("estado", Args{"estado": "idle"})
+	wantCode(t, "a sixth write", err, bus.CodeTooMany)
+	ana.Call("buzon", nil) // reading isn't writing
+	w.Clock.Add(time.Minute)
+	ana.Call("estado", Args{"estado": "idle"})
+}
+
+func TestALongThreadComesByPages(t *testing.T) {
+	w := New(t, bus.Options{})
+	w.Org("una")
+	ana := w.Who("una", "agente", "ana", "a", "asm:1").Enter("A")
+	w.Who("una", "persona", "bea", "", "asm:1").Enter("Bea")
+	n := ana.Send("persona:bea", "0")
+	for i := 1; i < 5; i++ {
+		ana.Call("enviar", Args{"responde_a": n, "a": "persona:bea", "cuerpo": fmt.Sprint(i)})
+	}
+	var got []string
+	after, pages := 0.0, 0
+	for more := true; more; pages++ {
+		m := ana.Call("hilo", Args{"numero": n, "despues_de": after, "limite": 2})
+		got = append(got, Bodies(m)...)
+		list := m["mensajes"].([]any)
+		after, more = list[len(list)-1].(map[string]any)["numero"].(float64), m["hay_mas"].(bool)
+	}
+	same(t, "all of it, in order", got, []string{"0", "1", "2", "3", "4"})
+	same(t, "pages", pages, 3)
 }
 
 func TestAThreadCantRunAway(t *testing.T) {
