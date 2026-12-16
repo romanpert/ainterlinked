@@ -39,7 +39,7 @@ func Run(t *testing.T, open func(t *testing.T) Env) {
 		{"events are numbered without gaps", events},
 		{"an error undoes everything", undone},
 	} {
-		t.Run(c.name, func(t *testing.T) { c.fn(t, open(t)) })
+		t.Run(c.name, func(t *testing.T) { t.Parallel(); c.fn(t, open(t)) })
 	}
 }
 
