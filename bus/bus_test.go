@@ -19,7 +19,8 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	bus.InBatchesOf(2) // so every erasure takes several
+	bus.InBatchesOf(2)            // so every erasure takes several
+	bus.RefusalsWait(time.Minute) // so the tests find them on record
 	code := m.Run()
 	pgtest.Drop()
 	os.Exit(code)
@@ -499,6 +500,83 @@ func TestErrorsCarryNobodysText(t *testing.T) {
 	_, notHers := eva.Try("hilo", Args{"numero": id})
 	same(t, "what doesn't exist and what isn't yours", fmt.Sprint(missing), fmt.Sprint(notHers))
 	_ = bea
+}
+
+// Following the events is being there: who only listens isn't thrown out, and
+// still gets what is sent to everyone.
+func TestListeningIsASignOfLife(t *testing.T) {
+	w := New(t, bus.Options{})
+	w.Org("una")
+	bea := w.Who("una", "persona", "bea", "", "asm:1")
+	cursor := bea.Call("entrar", Args{"nombre": "Bea"})["cursor"].(string)
+	ana := w.Who("una", "agente", "ana", "director", "asm:1").Enter("Director")
+	for range 5 { // ten minutes
+		w.Clock.Add(2 * time.Minute)
+		cursor = poll(t, bea, cursor, 0).Cursor
+		ana.Call("estado", nil)
+		if err := w.Bus.Work(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := column(w, "una", `SELECT person FROM events WHERE kind='salio'`); got != "" {
+		t.Errorf("taken for gone: %q", got)
+	}
+	ana.Send("*", "para todos")
+	same(t, "bea's mail", bea.Inbox(), []string{"para todos"})
+}
+
+// Whoever is told no hears it at once, even if the organization is busy
+// writing, and it is on record in the end.
+func TestARefusalDoesntWaitForItsRecord(t *testing.T) {
+	defer bus.RefusalsWait(50 * time.Millisecond)()
+	w := New(t, bus.Options{})
+	w.Org("una")
+	ana := w.Who("una", "agente", "ana", "director", "asm:1").Enter("Director")
+	leave, err := w.Bus.HoldWriter(ctx, "una")
+	if err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	_, err = ana.Try("hilo", Args{"numero": 999}) // a read: it needs no turn to write
+	wantCode(t, "the refusal", err, bus.CodeNotFound)
+	if d := time.Since(began); d > 2*time.Second {
+		t.Errorf("it took %s", d)
+	}
+	leave()
+	w.Bus.Settle()
+	same(t, "on record", column(w, "una", `SELECT code FROM audit WHERE method='hilo'`), "no_existe")
+}
+
+// A note written again takes the place of the one before, also in what the
+// person has left to write.
+func TestANoteWrittenAgainCountsOnce(t *testing.T) {
+	w := New(t, bus.Options{})
+	w.Org("una")
+	ana := w.Who("una", "agente", "ana", "director", "asm:1").Enter("Director")
+	for _, n := range []int{900, 1000, 400} {
+		ana.Call("dejar_relevo", Args{"nota": strings.Repeat("a", n)})
+		same(t, "bytes", column(w, "una", `SELECT bytes::text FROM usage WHERE person='ana'`), fmt.Sprint(n))
+	}
+	ana.Run("otra").Enter("Director").Call("dejar_relevo", Args{"nota": strings.Repeat("b", 100)})
+	same(t, "bytes of two executions", column(w, "una", `SELECT bytes::text FROM usage WHERE person='ana'`), "500")
+}
+
+// What is past its time goes in one round, however many batches it takes.
+func TestOldThingsGoInOneRound(t *testing.T) {
+	defer bus.ForgetInBatchesOf(2)()
+	w := New(t, bus.Options{})
+	w.Org("una")
+	ana := w.Who("una", "agente", "ana", "director", "asm:1").Enter("Director")
+	w.Who("una", "persona", "bea", "", "asm:1").Enter("Bea")
+	for i := range 9 {
+		ana.Send("persona:bea", fmt.Sprint(i))
+	}
+	w.Clock.Add(40 * 24 * time.Hour)
+	if err := w.Bus.Work(ctx); err != nil {
+		t.Fatal(err)
+	}
+	same(t, "left", column(w, "una", `SELECT count(*)::text FROM messages`), "0")
+	same(t, "bytes", column(w, "una", `SELECT bytes::text FROM usage WHERE person='ana'`), "0")
 }
 
 // Nobody could be heard while the service was down: coming back late isn't

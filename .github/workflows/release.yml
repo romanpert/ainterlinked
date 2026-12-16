@@ -24,8 +24,16 @@ jobs:
       - run: go test ./...
       - run: python packaging/pypi/build_wheels.py --version "${GITHUB_REF_NAME#v}" --dist dist
       - run: pipx run twine check dist/*.whl
+      # The service and its client go to the GitHub release only: dist/bin
+      # isn't published to PyPI.
+      - name: service and client
+        run: |
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-s -w" -o dist/bin/ainterlinked-server-linux-$arch ./cmd/ainterlinked-server
+          done
+          pipx run build --wheel --outdir dist/bin clients/python
       - name: checksums
-        run: cd dist/bin && sha256sum ainterlinked-* > SHA256SUMS
+        run: cd dist/bin && sha256sum ainterlinked-* ainterlinked_client-* > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: dist
@@ -59,5 +67,6 @@ jobs:
         with:
           files: |
             dist/bin/ainterlinked-*
+            dist/bin/ainterlinked_client-*
             dist/bin/SHA256SUMS
           generate_release_notes: true

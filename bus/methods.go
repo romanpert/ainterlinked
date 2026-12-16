@@ -555,7 +555,16 @@ func leaveHandover(c *call, p *noteIn) (any, int64, error) {
 	if err != nil {
 		return nil, 0, badField("nota", err)
 	}
-	if err := c.room(int64(len(note))); err != nil {
+	// Written again, it takes the place of this execution's previous one.
+	size := func() (n int64, err error) {
+		err = c.tx.QueryRow(`SELECT coalesce(sum(octet_length(body)),0)::bigint FROM handovers WHERE agent_id=? AND session_id=?`, c.post, c.run).Scan(&n)
+		return n, err
+	}
+	had, err := size()
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := c.room(max(0, int64(len(note))-had)); err != nil {
 		return nil, 0, err
 	}
 	h := core.Handover{AgentID: c.post, Harness: c.a.Agent, Source: core.SourceAgent, Gist: note, Body: note, CreatedAt: c.ms()}
@@ -573,7 +582,11 @@ func leaveHandover(c *call, p *noteIn) (any, int64, error) {
 	if _, err := c.tx.Exec(`UPDATE handovers SET shared=? WHERE id=?`, shared, id); err != nil {
 		return nil, 0, err
 	}
-	if err := c.use(int64(len(note))); err != nil {
+	has, err := size()
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := c.use(has - had); err != nil {
 		return nil, 0, err
 	}
 	return map[string]any{"numero": id}, id, c.emit("relevo", to, id)

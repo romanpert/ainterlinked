@@ -165,6 +165,16 @@ func conversations(t *testing.T, e Env) {
 				got = append(got, fmt.Sprintf("#%d %s %d %s", s.ThreadID, s.Subject, s.Count, s.Last.Body))
 			}
 			want(t, "conversations", strings.Join(got, "; "), w)
+			// Each one listed opens by its number, with what was counted.
+			for _, s := range list {
+				msgs, err := core.ReadThread(tx, box, s.ThreadID, 0, 0, false)
+				if err != nil {
+					return fmt.Errorf("opening #%d: %w", s.ThreadID, err)
+				}
+				if len(msgs) != s.Count {
+					t.Errorf("#%d opens with %d messages, the list says %d", s.ThreadID, len(msgs), s.Count)
+				}
+			}
 			return nil
 		})
 	}

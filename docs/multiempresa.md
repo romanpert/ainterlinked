@@ -337,7 +337,7 @@ Un solo camino, `GET /v1/eventos`: **flujo** (SSE) o **espera larga** (`?desde=�
 | Cualquier escritura por minuto: persona / organización | 600 / 6.000 |
 | Cuerpo / petición entera | 16 KB / 64 KB |
 | Mensajes de un hilo en cada respuesta | 100 |
-| Flujos: persona / organización | 5 / 200 |
+| Flujos: persona con sus agentes / organización | 40 / 200 |
 | Conexiones a la vez | 1 escribiendo y 3 leyendo |
 | Texto guardado: persona con sus agentes / organización | 250 MB / 1 GB |
 

@@ -1,0 +1,7 @@
+.git
+.claude
+bin
+dist
+clients
+docs
+**/__pycache__

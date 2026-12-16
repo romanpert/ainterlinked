@@ -61,7 +61,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres: ["17", "18"]
+        include:
+          - { postgres: "17", python: "3.11" }
+          - { postgres: "18", python: "3.14" }
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -77,11 +79,20 @@ jobs:
           go-version-file: go.mod
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - run: pip install ./clients/python pytest
+          python-version: ${{ matrix.python }}
+      - run: pip install ./clients/python pytest "mcp>=1.10,<2"
       - name: tests
         env:
           AINTERLINKED_TEST_PG: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
         run: |
           go test -race -v ./bus/... ./server ./store/... > out.txt 2>&1 || { cat out.txt; exit 1; }
-          if grep -E '^--- SKIP' out.txt | grep -v TestLoad; then exit 1; fi
+          if grep -E '^--- SKIP' out.txt | grep -v -e TestLoad -e TestClaudeCode; then exit 1; fi
+
+  # The container image starts, and as nobody in particular.
+  imagen:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t ainterlinked-server .
+      - run: docker run --rm ainterlinked-server roles | grep -q 'CREATE ROLE ainterlinked_app'
+      - run: docker run --rm -v estado:/datos ainterlinked-server clave /datos/prueba.semilla

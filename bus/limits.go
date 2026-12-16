@@ -36,7 +36,7 @@ func DefaultLimits() Limits {
 		PerPerson: 60, PerAgent: 30, PerThread: 30, PerMinute: 600,
 		DeliveriesPerson: 1000, Deliveries: 6000,
 		WritesPerson: 600, Writes: 6000,
-		StreamsPerson: 5, Streams: 200,
+		StreamsPerson: 40, Streams: 200, // everyone online may listen
 		BytesPerson: 250 << 20, Bytes: 1 << 30,
 	}
 }

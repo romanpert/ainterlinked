@@ -180,6 +180,11 @@ func (b *Bus) eventsAfter(ctx context.Context, a Actor, since string) (Batch, er
 			return err
 		}
 		b.limits.set(a.Org, l)
+		// Who only listens is here too: without this they'd be taken for
+		// gone, and what is sent to everyone would skip them.
+		for _, run := range runs {
+			b.seen.touch(a.Org, run, b.now().UnixMilli())
+		}
 		var top, purged int64
 		if err := tx.QueryRow(`SELECT seq_events, purged_events FROM orgs`).Scan(&top, &purged); err != nil {
 			return err

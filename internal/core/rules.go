@@ -127,16 +127,17 @@ func Deliver(tx Tx, id int64, space string, to []Delivery) error {
 
 // ReadThread returns the messages of a thread that box wrote or got, oldest
 // first, or all of them when all is set. id is one of those messages, or
-// the thread's own number; after and limit (0 = no limit) give it by pages.
+// the thread's own number, which is good even if the message that began it
+// isn't box's, or isn't kept any more; after and limit (0 = no limit) give it by pages.
 func ReadThread(q Querier, box string, id, after int64, limit int, all bool) ([]Message, error) {
 	n := b2i(all)
 	if limit <= 0 {
 		limit = math.MaxInt32
 	}
 	out, err := scanMsgs(q.Query(`SELECT `+msgCols+` FROM messages m
-		WHERE m.thread_id=(SELECT m.thread_id FROM messages m WHERE m.id=? AND (m.thread_id=m.id OR ?=1 OR `+visible+`))
+		WHERE m.thread_id=coalesce((SELECT m.thread_id FROM messages m WHERE m.id=? AND (?=1 OR `+visible+`)), ?)
 		  AND (?=1 OR `+visible+`) AND m.id>? ORDER BY m.id LIMIT ?`,
-		id, n, box, box, n, box, box, after, limit))
+		id, n, box, box, id, n, box, box, after, limit))
 	if err == nil && len(out) == 0 && after == 0 {
 		err = ErrNoMessage
 	}

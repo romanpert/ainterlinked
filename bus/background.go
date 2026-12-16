@@ -111,7 +111,7 @@ func (b *Bus) saveSeen(ctx context.Context, org string) error {
 // tend does an organization's share and sets when to look again.
 func (b *Bus) tend(ctx context.Context, org string) error {
 	now := b.now()
-	var erase bool
+	var erase, more bool
 	err := b.db.Background().Write(ctx, core.Scope{Org: org}, func(_ context.Context, tx core.Tx) error {
 		var state string
 		var deleteAt int64
@@ -129,8 +129,7 @@ func (b *Bus) tend(ctx context.Context, org string) error {
 		if err != nil {
 			return err
 		}
-		more, err := forgetOld(tx, now)
-		if err != nil {
+		if more, err = forgetOld(tx, now); err != nil {
 			return err
 		}
 		if more {
@@ -142,10 +141,24 @@ func (b *Bus) tend(ctx context.Context, org string) error {
 		_, err = tx.Exec(`UPDATE orgs SET next_due=?`, next)
 		return err
 	})
-	if err != nil || !erase {
+	if err != nil {
 		return err
 	}
-	return b.erase(ctx, org)
+	if erase {
+		return b.erase(ctx, org)
+	}
+	// Faster than the limits let anyone write, and each batch on its own so
+	// nobody waits long for a turn. What is left is for the next round.
+	for n := 1; more && n < oldBatches; n++ {
+		err := b.db.Background().Write(ctx, core.Scope{Org: org}, func(_ context.Context, tx core.Tx) (err error) {
+			more, err = forgetOld(tx, now)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // sayWhoLeft takes offline the executions that stopped calling and returns
@@ -208,7 +221,10 @@ var oldRows = []struct {
 	{"spent", `exp<?`, time.Hour},
 }
 
-const oldBatch = 5000
+var oldBatch = 5000
+
+// oldBatches are the most of them in a round, which is a minute.
+const oldBatches = 20
 
 // forgetOld drops what is past its time and counts the text that is left.
 // more says there was too much for one go.
@@ -226,7 +242,7 @@ func forgetOld(tx core.Tx, now time.Time) (more bool, err error) {
 		if err != nil {
 			return false, err
 		}
-		more = more || n == oldBatch
+		more = more || n == int64(oldBatch)
 		if o.table == "messages" || o.table == "handovers" {
 			text += n
 		}

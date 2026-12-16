@@ -73,6 +73,7 @@ type Bus struct {
 
 	exporting sync.Mutex
 	erasing   chan struct{} // one person at a time (eraseNoted)
+	refusals  sync.WaitGroup
 }
 
 // New returns a bus over a store that has been verified.
@@ -341,6 +342,15 @@ func audit(tx core.Tx, now int64, a Actor, method, space string, ref int64, code
 	return err
 }
 
+// refusalWait is how long a refusal waits to be on record before it is
+// answered. An organization busy writing would otherwise make whoever asked
+// give up without knowing they were told no.
+var refusalWait = 300 * time.Millisecond
+
+// Settle waits until the refusals answered are on record: before closing the
+// database.
+func (b *Bus) Settle() { b.refusals.Wait() }
+
 // denied records a refusal in a transaction of its own, since the request's
 // was undone. Only those a valid pass can explain: one that doesn't verify
 // proves nothing about the organization it names.
@@ -361,10 +371,25 @@ func (b *Bus) denied(ctx context.Context, a Actor, method, space string, why err
 	if !validRef.MatchString(space) {
 		space = ""
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	done := make(chan struct{})
+	b.refusals.Add(1)
+	go func() {
+		defer b.refusals.Done()
+		defer close(done)
+		b.recordDenied(context.WithoutCancel(ctx), a, method, space, code)
+	}()
+	select {
+	case <-done:
+	case <-time.After(refusalWait):
+	}
+}
+
+func (b *Bus) recordDenied(ctx context.Context, a Actor, method, space string, code Code) {
+	ctx, cancel := context.WithTimeout(ctx, maxWait)
 	defer cancel()
 	leave, err := b.gate.enter(ctx, a.Org, a.Person, writing)
 	if err != nil {
+		b.log.Warn("a refusal wasn't recorded", "metodo", method, "org", a.Org, "codigo", string(code), "error", err)
 		return
 	}
 	defer leave()

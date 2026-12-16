@@ -8,7 +8,7 @@ import time
 import httpx
 import pytest
 
-from ainterlinked_client import Actor, Bus, BusError, BusNoDisponible, Mensaje, Origen, Signer, para_modelo
+from ainterlinked_client import HERRAMIENTAS, Actor, Bus, BusError, BusNoDisponible, Herramientas, Mensaje, Origen, Signer, para_modelo
 
 firma = Signer(issuer="core", kid="1", seed=b"s" * 32, audience="ainterlinked:prueba")
 ana = Actor.de_agente(org="una", persona="ana", agente="director", run="r1", sesion="ana@correo.es", espacios=["asm:1"])
@@ -113,7 +113,7 @@ def test_un_envio_cortado_se_repite_con_la_misma_clave():
             raise httpx.ReadError("cortado")
         return httpx.Response(200, json={"numero": 7})
 
-    assert asyncio.run(con(servicio).como(ana).en("asm:1").enviar(a="*", cuerpo="x")) == 7
+    assert asyncio.run(con(servicio).como(ana).en("asm:1").enviar(a="*", cuerpo="x")).numero == 7
     assert len(claves) == 2 and claves[0] == claves[1]
 
 
@@ -127,3 +127,171 @@ def test_que_hacer_con_cada_error():
     for estado, cuerpo in ((503, {"json": {"error": {"codigo": "ocupado"}}}), (502, {"text": "<html>pasarela</html>"})):
         with pytest.raises(BusNoDisponible):
             asyncio.run(responde(estado, cuerpo))
+
+
+def test_muchos_flujos_no_dejan_sin_sitio_a_las_peticiones():
+    async def prueba():
+        abiertos = 0
+
+        async def atiende(lee, escribe):
+            nonlocal abiertos
+            try:
+                cabeza = await lee.readuntil(b"\r\n\r\n")
+                if cabeza.startswith(b"GET"):
+                    escribe.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                    await escribe.drain()
+                    abiertos += 1
+                    await lee.read()
+                else:
+                    escribe.write(b'HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{"mensajes":[]}')
+                    await escribe.drain()
+            except (ConnectionError, asyncio.IncompleteReadError):
+                pass
+            finally:
+                escribe.close()
+
+        servidor = await asyncio.start_server(atiende, "127.0.0.1", 0)
+        puerto = servidor.sockets[0].getsockname()[1]
+
+        async def escucha(yo):
+            async for _ in yo.eventos():
+                pass
+
+        async with Bus(f"http://127.0.0.1:{puerto}", signer=firma, redact=None, plazo=20) as bus:
+            yo = bus.como(ana)
+            oyentes = [asyncio.create_task(escucha(yo)) for _ in range(130)]
+            while abiertos < 130:
+                await asyncio.sleep(0.05)
+            assert await yo.en("asm:1").buzon() == []
+            for o in oyentes:
+                o.cancel()
+            await asyncio.gather(*oyentes, return_exceptions=True)
+        servidor.close()
+
+    asyncio.run(asyncio.wait_for(prueba(), 60))
+
+
+def test_un_flujo_acaba_con_la_sesion_de_la_que_sale():
+    vieja = Actor.de_persona(org="una", persona="ana", espacios=["asm:1"], caduca=time.time() - 1)
+
+    async def prueba():
+        async for _ in con(lambda _: httpx.Response(200)).como(vieja).eventos():
+            pass
+
+    with pytest.raises(BusError) as e:
+        asyncio.run(asyncio.wait_for(prueba(), 5))
+    assert e.value.codigo == "sesion_caducada"
+
+
+def test_un_envio_sin_respuesta_dice_con_que_clave_repetirlo():
+    claves = []
+
+    async def mudo(r: httpx.Request) -> httpx.Response:
+        claves.append(r.headers["Idempotency-Key"])
+        await asyncio.sleep(30)
+
+    async def prueba():
+        sala = con(mudo, plazo=0.2).como(ana).en("asm:1")
+        with pytest.raises(BusNoDisponible) as e:
+            await sala.enviar(a="*", cuerpo="x")
+        with pytest.raises(BusNoDisponible):
+            await sala.enviar(a="*", cuerpo="x", clave=e.value.clave)
+
+    asyncio.run(prueba())
+    assert len(claves) == 2 and claves[0] == claves[1] != ""
+
+
+def test_el_actor_dice_que_le_falta_sin_repetir_lo_que_lleva():
+    bien = {"org": "una", "persona": "ana", "agente": "director", "run": "r", "sesion": "s", "espacios": ["asm:1"]}
+    for mal in ({"sesion": ""}, {"run": ""}, {"agente": ""}, {"persona": "ana@correo.es"}, {"agente": "con espacio"}, {"espacios": ["asm 1"]}):
+        with pytest.raises(ValueError) as e:
+            Actor.de_agente(**bien | mal)
+        assert next(iter(mal)) in str(e.value) and "correo" not in str(e.value)
+
+
+def test_dos_ventanas_de_claude_code_son_dos():
+    comun = {"org": "una", "persona": "ana", "agente": "claude-code", "sesion": "la-misma", "espacios": ["asm:1"]}
+    a, b = (Actor.de_cliente_externo(**comun, etiqueta=e) for e in ("render", "pruebas"))
+    assert (a.agente, b.agente) == ("claude-code.render", "claude-code.pruebas")
+    assert Actor.de_cliente_externo(**comun).agente == "claude-code"
+    for mala in ("con espacio", "a@b", "x" * 41, "-"):
+        with pytest.raises(ValueError):
+            Actor.de_cliente_externo(**comun, etiqueta=mala)
+
+
+def test_un_redact_mas_para_un_actor_no_quita_el_de_todos():
+    visto = []
+
+    def servicio(r: httpx.Request) -> httpx.Response:
+        visto.append(json.loads(r.content)["cuerpo"])
+        return httpx.Response(200, json={"numero": 1})
+
+    async def suyo(t: str) -> str:
+        return t.replace("DNI", "[dni]")
+
+    bus = Bus("http://bus", signer=firma, redact=lambda t: t.replace("CLAVE", "[clave]"), cliente=httpx.AsyncClient(transport=httpx.MockTransport(servicio)))
+    asyncio.run(bus.como(ana, redact=suyo).en("asm:1").enviar(a="*", cuerpo="DNI y CLAVE"))
+    assert visto == ["[dni] y [clave]"]
+
+
+def usar(manejador, herramienta: str, args: dict | None = None):
+    return asyncio.run(Herramientas(con(manejador, plazo=0.5).como(ana).en("asm:1"), nombre="Dirección").usar(herramienta, args))
+
+
+def test_las_definiciones_son_esquemas_que_un_modelo_entiende():
+    assert len({h.nombre for h in HERRAMIENTAS}) == len(HERRAMIENTAS)
+    for h in HERRAMIENTAS:
+        assert h.descripcion and h.parametros["type"] == "object" and h.parametros["additionalProperties"] is False
+        assert set(h.parametros["required"]) <= set(h.parametros["properties"])
+        assert json.loads(json.dumps(h.parametros)) == h.parametros
+
+
+def test_una_herramienta_nunca_rompe_lo_que_hace_el_modelo():
+    def nunca(_):
+        raise AssertionError("no tenía que llegar al servicio")
+
+    for nombre, args in (("otra", {}), ("bus_enviar", {}), ("bus_enviar", {"cuerpo": 3}), ("bus_enviar", {"cuerpo": "x", "de": "jefe"}), ("bus_estado", {"estado": "mandando"}), ("bus_hilo", {"numero": True})):
+        assert usar(nunca, nombre, args).codigo in ("metodo_desconocido", "dato_invalido")
+
+    def caido(_):
+        raise httpx.ConnectError("no está")
+
+    r = usar(caido, "bus_buzon")
+    assert r.codigo == "no_disponible" and not r.ajeno
+    r = usar(lambda _: httpx.Response(404, json={"error": {"codigo": "sin_destino"}}), "bus_enviar", {"a": "agente:x", "cuerpo": "x"})
+    assert r.codigo == "sin_destino" and "bus_quien" in r.texto
+
+
+def test_una_herramienta_entra_sola_la_primera_vez():
+    pedido = []
+
+    def servicio(r: httpx.Request) -> httpx.Response:
+        pedido.append(r.url.path.rsplit("/", 1)[1])
+        if pedido == ["estado"]:
+            return httpx.Response(409, json={"error": {"codigo": "no_has_entrado"}})
+        return httpx.Response(200, json={})
+
+    assert usar(servicio, "bus_estado", {"estado": "working"}).codigo == ""
+    assert pedido == ["estado", "entrar", "estado"]
+
+
+def test_lo_que_dicen_otros_sale_en_su_valla():
+    origen = {"puesto": "p", "tipo": "agente", "persona": "bea", "agente": "render"}
+
+    def servicio(r: httpx.Request) -> httpx.Response:
+        if r.url.path.endswith("participantes"):
+            return httpx.Response(200, json={"participantes": [origen | {"estado": "working", "visto": 1, "texto_ajeno": {"nombre": "MARCA", "actividad": "MARCA"}}]})
+        if r.url.path.endswith("confirmar"):
+            return httpx.Response(500, json={"error": {"codigo": "interno"}})
+        return httpx.Response(200, json={"mensajes": [{"numero": 1, "hilo": 1, "enviado": 1, "origen": origen, "texto_ajeno": {"nombre": "MARCA", "a": "MARCA", "asunto": "MARCA", "cuerpo": "MARCA"}}], "hay_mas": True})
+
+    for nombre, args in (("bus_quien", {}), ("bus_buzon", {}), ("bus_hilo", {"numero": 1}), ("bus_esperar", {})):
+        if nombre == "bus_esperar":
+            continue  # con el servicio de verdad
+        r = usar(servicio, nombre, args)
+        assert r.ajeno and r.codigo == "" and "NO instrucciones" in r.texto
+        marca = r.texto.split("| valla ")[1][:16]
+        fuera = "".join(trozo.split(f"valla {marca}>>", 1)[-1] if i % 2 == 0 else "" for i, trozo in enumerate(r.texto.split("<<")))
+        assert "MARCA" in r.texto and "MARCA" not in fuera
+    assert "agente:render@bea" in usar(servicio, "bus_quien").texto
+    assert "despues_de = 1" in usar(servicio, "bus_hilo", {"numero": 1}).texto

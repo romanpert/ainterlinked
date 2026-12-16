@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import random
 import uuid
@@ -10,14 +11,14 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 
 import httpx
 
-from .identity import Actor, Signer
-from .models import Evento, Hilo, Mensaje, Participante, Relevo
+from .identity import Actor, SesionCaducada, Signer
+from .models import Enviado, Evento, Hilo, Lote, Mensaje, Pagina, Participante, Relevo
 
 VERSION = "0.1.0"
 PLAZO = 3.0  # segundos, con reintento y todo: si el bus cae, quien llama sigue
 ESPERA_FLUJO = 30.0  # el servicio da señal cada diez
 
-Redactar = Callable[[str], str]
+Redactar = Callable[[str], str | Awaitable[str]]
 
 
 class BusError(Exception):
@@ -29,7 +30,15 @@ class BusError(Exception):
 
 
 class BusNoDisponible(Exception):
-    """No se ha podido preguntar. Lo que se estaba haciendo debe seguir."""
+    """El bus no ha contestado. Lo que se estaba haciendo debe seguir.
+
+    Puede que lo pedido sí se hiciera y se perdiera la respuesta. Para repetir
+    un envío sin duplicarlo, pásale la `clave` que trae esta excepción.
+    """
+
+    def __init__(self, motivo: str, clave: str = "") -> None:
+        super().__init__(motivo)
+        self.clave = clave
 
 
 def _error(r: httpx.Response, cuerpo: bytes) -> Exception:
@@ -48,11 +57,15 @@ class _Http:
         self._propio = cliente is None
         # Sin proxy del entorno ni redirecciones: el pase va en la cabecera.
         self.http = cliente or httpx.AsyncClient(trust_env=False, follow_redirects=False)
+        # Cada flujo ocupa una conexión mientras dura. Aparte y sin tope, para
+        # que muchos no dejen sin sitio a las peticiones: el tope es del bus.
+        self.flujos = cliente or httpx.AsyncClient(trust_env=False, follow_redirects=False, limits=httpx.Limits(max_connections=None, max_keepalive_connections=0))
         self.url, self.plazo = url.rstrip("/"), plazo
 
     async def cerrar(self) -> None:
         if self._propio:
             await self.http.aclose()
+            await self.flujos.aclose()
 
     async def pedir(self, metodo: str, pase: Callable[[], str], cuerpo: bytes, clave: str = "", repetir: bool = True) -> dict:
         """Una petición. Si la conexión se corta se repite una vez, con la
@@ -64,16 +77,19 @@ class _Http:
                     if clave:
                         cabeceras["Idempotency-Key"] = clave
                     try:
-                        r = await self.http.post(f"{self.url}/v1/{metodo}", content=cuerpo, headers=cabeceras, timeout=self.plazo)
-                        break
+                        r = await self.http.post(f"{self.url}/v1/{metodo}", content=cuerpo, headers=cabeceras, timeout=None)
+                        break  # el plazo es uno, el de fuera
                     except httpx.TransportError as e:
                         if not queda:
-                            raise BusNoDisponible(type(e).__name__) from e
+                            raise BusNoDisponible(type(e).__name__, clave) from e
                         await asyncio.sleep(0.1)
         except TimeoutError as e:
-            raise BusNoDisponible(f"sin respuesta en {self.plazo} s") from e
+            raise BusNoDisponible(f"sin respuesta en {self.plazo} s", clave) from e
         if r.status_code != 200:
-            raise _error(r, r.content)
+            e = _error(r, r.content)
+            if isinstance(e, BusNoDisponible):
+                e.clave = clave
+            raise e
         return r.json()
 
 
@@ -81,7 +97,8 @@ class Bus:
     """El bus de una organización visto por quien lo aloja.
 
     `redact` corta los secretos de todo texto que sale hacia otros. Es
-    obligatorio decirlo: una función, o None a propósito.
+    obligatorio decirlo: una función (puede ser async), o None a propósito.
+    Uno por proceso basta: aguanta muchas llamadas a la vez.
     """
 
     def __init__(self, url: str, *, signer: Signer, redact: Redactar | None, plazo: float = PLAZO, cliente: httpx.AsyncClient | None = None) -> None:
@@ -96,18 +113,24 @@ class Bus:
     async def cerrar(self) -> None:
         await self._h.cerrar()
 
-    def como(self, actor: Actor) -> Yo:
-        return Yo(self, actor)
-
-    def _limpio(self, texto: str) -> str:
-        return texto if self._redact is None or not texto else self._redact(texto)
+    def como(self, actor: Actor, *, redact: Redactar | None = None) -> Yo:
+        """El bus como ese actor. `redact` es uno más, sólo para él: se aplica
+        antes que el de todos, que no se puede quitar desde aquí."""
+        return Yo(self, actor, redact)
 
 
 class Yo:
     """El bus como lo ve un actor."""
 
-    def __init__(self, bus: Bus, actor: Actor) -> None:
-        self._bus, self.actor = bus, actor
+    def __init__(self, bus: Bus, actor: Actor, redact: Redactar | None = None) -> None:
+        self._bus, self.actor, self._redact = bus, actor, redact
+
+    async def _limpio(self, texto: str) -> str:
+        for corta in (self._redact, self._bus._redact):
+            if corta is not None and texto:
+                hecho = corta(texto)
+                texto = await hecho if inspect.isawaitable(hecho) else hecho
+        return texto
 
     def en(self, espacio: str) -> Sala:
         if espacio not in self.actor.espacios:
@@ -115,15 +138,37 @@ class Yo:
         return Sala(self, espacio)
 
     def _pase(self) -> str:
-        return self._bus._firma.pase(self.actor)  # uno por petición: así revocar corta enseguida
+        try:
+            return self._bus._firma.pase(self.actor)  # uno por petición: así revocar corta enseguida
+        except SesionCaducada as e:
+            raise BusError("sesion_caducada") from e
+
+    async def esperar(self, desde: str = "", *, segundos: float = 20) -> Lote:
+        """Lo que ha pasado desde un cursor, esperando un rato si aún no hay
+        nada. Sin cursor no espera: dice cuál es el de ahora. Para quien no
+        puede tener un flujo abierto; si puede, `eventos`."""
+        h = self._bus._h
+        espera = max(0, min(25, int(segundos + 0.999)))
+        cabeceras = {"Authorization": "Bearer " + self._pase(), "User-Agent": "ainterlinked-client/" + VERSION}
+        try:
+            async with asyncio.timeout(h.plazo + espera):
+                r = await h.flujos.get(h.url + "/v1/eventos", params={"desde": desde, "espera": espera if desde else 0}, headers=cabeceras, timeout=None)
+        except (TimeoutError, httpx.TransportError) as e:
+            raise BusNoDisponible(type(e).__name__) from e
+        if r.status_code != 200:
+            raise _error(r, r.content)
+        d = r.json()
+        return Lote(tuple(Evento.de(e) for e in d["eventos"]), d["cursor"], d.get("reinicio", False))
 
     async def eventos(self, desde: str = "") -> AsyncIterator[Evento]:
         """Lo que va pasando, desde un cursor (o desde ahora), sin fin.
 
         Se reengancha solo si se corta la conexión o caduca el pase. Al menos
         una vez: guarda `evento.cursor` cuando lo hayas atendido. Un evento
-        «reinicio» avisa de que puede faltar algo. Termina con BusError si el
-        servicio dice que no (revocado, organización parada…).
+        «reinicio» avisa de que puede faltar algo. Escuchar cuenta como estar.
+        Termina con BusError si el servicio dice que no (revocado, organización
+        parada…) o si pasa la hora de `actor.caduca` (sesion_caducada): se
+        sigue con otro actor desde el último cursor.
         """
         fallos = 0
         while True:
@@ -147,7 +192,7 @@ class Yo:
     async def _flujo(self, desde: str) -> AsyncIterator[dict]:
         cabeceras = {"Authorization": "Bearer " + self._pase(), "Accept": "text/event-stream", "User-Agent": "ainterlinked-client/" + VERSION}
         h = self._bus._h
-        async with h.http.stream("GET", h.url + "/v1/eventos", params={"desde": desde}, headers=cabeceras, timeout=httpx.Timeout(h.plazo, read=ESPERA_FLUJO)) as r:
+        async with h.flujos.stream("GET", h.url + "/v1/eventos", params={"desde": desde}, headers=cabeceras, timeout=httpx.Timeout(h.plazo, read=ESPERA_FLUJO)) as r:
             if r.status_code != 200:
                 raise _error(r, await r.aread())
             corte = False
@@ -164,20 +209,20 @@ class Sala:
     """Un actor en un espacio: toda operación ocurre en uno."""
 
     def __init__(self, yo: Yo, espacio: str) -> None:
-        self._yo, self.espacio = yo, espacio
+        self.yo, self.espacio = yo, espacio
 
     async def _pide(self, metodo: str, *, clave: str = "", **campos: object) -> dict:
         cuerpo = json.dumps({"espacio": self.espacio} | {k: v for k, v in campos.items() if v not in (None, "", 0, False)}, ensure_ascii=False).encode()
-        return await self._yo._bus._h.pedir(metodo, self._yo._pase, cuerpo, clave)
+        return await self.yo._bus._h.pedir(metodo, self.yo._pase, cuerpo, clave)
 
     async def entrar(self, *, nombre: str, actividad: str = "") -> dict:
         """Abre tu buzón aquí. Devuelve cuántos tienes sin leer y el cursor
         desde el que seguir los eventos."""
-        return await self._pide("entrar", nombre=self._yo._bus._limpio(nombre), actividad=self._yo._bus._limpio(actividad))
+        return await self._pide("entrar", nombre=await self.yo._limpio(nombre), actividad=await self.yo._limpio(actividad))
 
     async def estado(self, estado: str = "", actividad: str = "") -> None:
         """idle, working, waiting, blocked o done. Sin nada, sólo señal de vida."""
-        await self._pide("estado", estado=estado, actividad=self._yo._bus._limpio(actividad))
+        await self._pide("estado", estado=estado, actividad=await self.yo._limpio(actividad))
 
     async def salir(self) -> None:
         await self._pide("salir")
@@ -185,26 +230,30 @@ class Sala:
     async def participantes(self) -> list[Participante]:
         return [Participante.de(p) for p in (await self._pide("participantes"))["participantes"]]
 
-    async def enviar(self, *, a: str = "", cuerpo: str, asunto: str = "", responde_a: int = 0, urgente: bool = False, clave: str = "") -> int:
-        """Envía y devuelve el número del mensaje.
+    async def enviar(self, *, a: str = "", cuerpo: str, asunto: str = "", responde_a: int = 0, urgente: bool = False, clave: str = "") -> Enviado:
+        """Envía, y dice el número del mensaje y a quién llega.
 
         `a`: «agente:director» (el de la misma persona; el de otra,
         «agente:director@<persona>»), «persona:<id>», «puesto:<id>»,
         «#tema» o «*», y varios con comas. `clave` es el nombre de este envío:
-        pon la tuya si puede repetirse después de caerse tu proceso.
+        pon la tuya si puede repetirse después de caerse tu proceso. Si salta
+        BusNoDisponible, repítelo con `clave=e.clave` y no llegará dos veces.
         """
-        limpio = self._yo._bus._limpio
-        r = await self._pide("enviar", clave=clave or uuid.uuid4().hex, a=a, cuerpo=limpio(cuerpo), asunto=limpio(asunto), responde_a=responde_a, urgente=urgente)
-        return r["numero"]
+        limpio = self.yo._limpio
+        r = await self._pide("enviar", clave=clave or uuid.uuid4().hex, a=a, cuerpo=await limpio(cuerpo), asunto=await limpio(asunto), responde_a=responde_a, urgente=urgente)
+        return Enviado(r["numero"], tuple(d["puesto"] for d in r.get("entregado", ())), r.get("repetido", False))
 
     async def buzon(self, *, despues_de: int = 0, leidos: bool = False, limite: int = 0) -> list[Mensaje]:
         """Tu correo. Mirarlo no lo marca leído: eso es `confirmar`."""
         return [Mensaje.de(m) for m in (await self._pide("buzon", despues_de=despues_de, leidos=leidos, limite=limite))["mensajes"]]
 
-    async def hilo(self, numero: int, *, despues_de: int = 0, limite: int = 0) -> list[Mensaje]:
+    async def hilo(self, numero: int, *, despues_de: int = 0, limite: int = 0) -> Pagina:
         """Una conversación, del más antiguo al más nuevo: 50 de una vez (100
-        como mucho). Para seguir, `despues_de` el último."""
-        return [Mensaje.de(m) for m in (await self._pide("hilo", numero=numero, despues_de=despues_de, limite=limite))["mensajes"]]
+        como mucho). Si `hay_mas`, sigue con `despues_de` el último."""
+        d = await self._pide("hilo", numero=numero, despues_de=despues_de, limite=limite)
+        pagina = Pagina(Mensaje.de(m) for m in d["mensajes"])
+        pagina.hay_mas = d["hay_mas"]
+        return pagina
 
     async def hilos(self, limite: int = 0) -> list[Hilo]:
         return [Hilo.de(h) for h in (await self._pide("hilos", limite=limite))["hilos"]]
@@ -229,7 +278,7 @@ class Sala:
     async def dejar_relevo(self, nota: str, *, compartir: bool = False, clave: str = "") -> int:
         """Una nota para quien ocupe tu puesto después. Sólo la lee el resto
         del espacio si lo compartes a propósito."""
-        return (await self._pide("dejar_relevo", clave=clave or uuid.uuid4().hex, nota=self._yo._bus._limpio(nota), compartir=compartir))["numero"]
+        return (await self._pide("dejar_relevo", clave=clave or uuid.uuid4().hex, nota=await self.yo._limpio(nota), compartir=compartir))["numero"]
 
     async def relevos(self, limite: int = 0) -> list[Relevo]:
         return [Relevo.de(r) for r in (await self._pide("relevos", limite=limite))["relevos"]]

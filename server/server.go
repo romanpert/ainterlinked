@@ -98,7 +98,10 @@ func (s *Service) check(ctx context.Context) error {
 }
 
 // Close closes the database.
-func (s *Service) Close() error { return s.db.Close() }
+func (s *Service) Close() error {
+	s.bus.Settle()
+	return s.db.Close()
+}
 
 // Run serves until ctx ends or row security stops holding.
 func (s *Service) Run(ctx context.Context, l net.Listener) error {
