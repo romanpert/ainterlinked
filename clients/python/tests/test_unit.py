@@ -295,3 +295,20 @@ def test_lo_que_dicen_otros_sale_en_su_valla():
         assert "MARCA" in r.texto and "MARCA" not in fuera
     assert "agente:render@bea" in usar(servicio, "bus_quien").texto
     assert "despues_de = 1" in usar(servicio, "bus_hilo", {"numero": 1}).texto
+
+
+def test_un_secreto_no_sale_por_la_direccion_ni_por_un_tema():
+    def nunca(_):
+        raise AssertionError("ha salido")
+
+    sala = Bus("http://bus", signer=firma, redact=lambda t: t.replace("sk-1", "[x]"), cliente=httpx.AsyncClient(transport=httpx.MockTransport(nunca))).como(ana).en("asm:1")
+    for cosa in (lambda: sala.enviar(a="*,#sk-1", cuerpo="x"), lambda: sala.suscribir("sk-1")):
+        with pytest.raises(BusError) as e:
+            asyncio.run(cosa())
+        assert e.value.codigo == "dato_invalido"
+    assert asyncio.run(Herramientas(sala, nombre="x").usar("bus_enviar", {"a": "#sk-1", "cuerpo": "x"})).codigo == "dato_invalido"
+
+
+def test_un_caracter_a_medias_no_rompe_la_herramienta():
+    assert usar(lambda _: httpx.Response(200, json={"numero": 1}), "bus_enviar", {"a": "*", "cuerpo": "x\ud800"}).codigo == "dato_invalido"
+    assert usar(lambda _: httpx.Response(200, json={"numero": 1}), "bus_enviar", {"a": "*", "cuerpo": "ñ 🦜"}).codigo == ""

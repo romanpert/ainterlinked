@@ -4,3 +4,10 @@
 *.bak-ainterlinked-*
 *.bak-interlinked-*
 __pycache__/
+# Del servicio: claves, configuración y estado no van al repo ni a la imagen.
+*.semilla
+/config.json
+/estado.json
+/roles.sql
+/ainterlinked-server
+/ainterlinked-server.exe

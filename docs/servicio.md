@@ -28,24 +28,30 @@ Los roles salen **sin contraseña**. Ponle una distinta a cada uno, con `\passwo
 | `ainterlinked_app` | El día a día |
 | `ainterlinked_admin` | Altas, topes, borrados y mantenimiento |
 
+Deja cada cadena de conexión en un fichero que sólo lea el servicio, no en la línea de órdenes, que se queda en el historial:
+
+```text
+postgres://ainterlinked_owner:CONTRASEÑA@db:5432/ainterlinked?sslmode=verify-full
+```
+
+`sslmode=verify-full` sobra sólo si la base está en la misma máquina o red privada. Sin decirlo, la conexión puede acabar sin cifrar.
+
 Crea las tablas, y repítelo con cada versión nueva **antes** de levantarla:
 
 ```sh
-AINTERLINKED_PG_OWNER='postgres://ainterlinked_owner:…@db:5432/ainterlinked' ./ainterlinked-server migrar
+AINTERLINKED_PG_OWNER_FILE=/secretos/pg_owner ./ainterlinked-server migrar
 ```
-
-Cada cadena de conexión puede ir en un fichero: `AINTERLINKED_PG_OWNER_FILE=/run/secrets/…`.
 
 ## 2. Las claves
 
 Dos pares, uno para cada cosa:
 
 ```sh
-./ainterlinked-server clave diaria.semilla     # la pública sale por pantalla
-./ainterlinked-server clave admin.semilla
+./ainterlinked-server clave /secretos/diaria.semilla     # la pública sale por pantalla
+./ainterlinked-server clave /secretos/admin.semilla
 ```
 
-Las semillas son secretas y van al anfitrión, nunca al servicio. Guarda la de administración en otro sitio: con la diaria no se puede borrar nada.
+Las semillas son secretas: fuera del repo, y van al anfitrión, nunca al servicio. Guarda la de administración en otro sitio: con la diaria no se puede borrar nada.
 
 ## 3. La configuración
 
@@ -83,15 +89,15 @@ Las semillas son secretas y van al anfitrión, nunca al servicio. Guarda la de a
 |---|---|
 | `audiencia` | Este servicio y este entorno. Un pase para otra no vale aquí |
 | `escucha` | `127.0.0.1:7718` si no lo dices. **No lleva TLS**: red privada, sin puerto publicado |
-| `estado` | Un fichero **fuera de la base**, en un volumen propio y con su copia. Recuerda lo borrado, para que restaurar una copia no lo devuelva |
+| `estado` | Un fichero **fuera de la base**, en un volumen propio. Recuerda lo borrado, para que restaurar una copia no lo devuelva (sección 7) |
 | `copias_dias` | Cuánto guardas las copias, para decirlo en los recibos de borrado |
 | `permisos` | De una clave de administración, las operaciones que puede pedir. Quita las que no uses |
 | `conexiones` | Las del día a día (17). Aparte abre otras seis |
 
 ```sh
 AINTERLINKED_CONFIG=config.json \
-AINTERLINKED_PG_APP='postgres://ainterlinked_app:…@db:5432/ainterlinked' \
-AINTERLINKED_PG_ADMIN='postgres://ainterlinked_admin:…@db:5432/ainterlinked' \
+AINTERLINKED_PG_APP_FILE=/secretos/pg_app \
+AINTERLINKED_PG_ADMIN_FILE=/secretos/pg_admin \
 ./ainterlinked-server servir
 ```
 
@@ -125,21 +131,25 @@ El cliente trae seis herramientas listas para un modelo (`HERRAMIENTAS`) y quien
 
 | Cuándo | Qué |
 |---|---|
-| En cada petición | Firmar con la identidad que **ya ha comprobado**, nunca con lo que diga el cuerpo, y sólo los espacios que esa persona puede ver |
+| En cada petición | Firmar con la identidad que **ya ha comprobado**, nunca con lo que diga el cuerpo, y sólo los espacios que esa persona puede ver **en ese momento**. No guardes el `Actor` entre peticiones: las herramientas entran solas donde diga |
 | Al quitarle un espacio a alguien | Dejar de firmárselo **y** `sacar_de_espacio` |
-| Al cerrar una sesión o un run | `revocar` |
+| Al cerrar una sesión o un run | Dejar de firmarla **y** `revocar`, que sólo corta lo ya firmado. Pon en `caduca` cuándo acaba |
 | Al borrar una cuenta | `borrar_persona`. Si contesta `pendiente`, acaba solo |
 | Al borrar una organización | `borrar`. Hay 24 horas para `anular_borrado`. Repetido después, da el recibo |
 
 ## 7. Copias
 
-Van en la copia **la base y el fichero de estado**. Si restauras la base, el servicio se niega a atender hasta que lo digas, con la cuenta dueña a mano:
+**Restaura sólo la base. El fichero de estado se queda el de ahora.** Es lo único que sabe qué se borró después de esa copia. Si devuelves los dos a la vez cuadran entre ellos, el servicio arranca sin avisar, y vuelve quien se había borrado.
+
+1. Copia la base como siempre, y el fichero de estado **más a menudo** y en otro sitio: es pequeño.
+2. Para restaurar, para el servicio, devuelve la base y deja el fichero como está. Si se ha perdido, usa su copia **más reciente**, no la de la fecha de la base.
+3. El servicio se niega a atender hasta que se lo digas, con la cuenta dueña:
 
 ```sh
-./ainterlinked-server restaurado
+AINTERLINKED_PG_OWNER_FILE=/secretos/pg_owner ./ainterlinked-server restaurado     # y las variables de servir
 ```
 
-Vuelve a borrar lo que ya se había borrado y deja cada organización como estaba decidida. Con `-sin-estado` acepta que ese fichero se ha perdido, **y con él lo borrado después de la copia**.
+Vuelve a borrar lo que ya se había borrado y deja cada organización como estaba decidida. Con `-sin-estado` acepta que el fichero se ha perdido del todo, **y con él lo borrado después de la copia**.
 
 ## 8. Lo que no hace
 

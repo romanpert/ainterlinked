@@ -24,20 +24,32 @@ jobs:
       - run: go test ./...
       - run: python packaging/pypi/build_wheels.py --version "${GITHUB_REF_NAME#v}" --dist dist
       - run: pipx run twine check dist/*.whl
-      # The service and its client go to the GitHub release only: dist/bin
-      # isn't published to PyPI.
-      - name: service and client
-        run: |
-          for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-s -w" -o dist/bin/ainterlinked-server-linux-$arch ./cmd/ainterlinked-server
-          done
-          pipx run build --wheel --outdir dist/bin clients/python
       - name: checksums
-        run: cd dist/bin && sha256sum ainterlinked-* ainterlinked_client-* > SHA256SUMS
+        run: cd dist/bin && sha256sum ainterlinked-* > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: dist
           path: dist
+
+  # The service and its Python client go to the GitHub release only. Apart, so
+  # that what builds them never touches the wheels that go to PyPI.
+  service:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: |
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-s -w" -o service/ainterlinked-server-linux-$arch ./cmd/ainterlinked-server
+          done
+          pipx run build==1.2.2 --wheel --outdir service clients/python
+          cd service && sha256sum * > SERVICE_SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: service
+          path: service
 
   pypi:
     needs: build
@@ -54,7 +66,7 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
 
   github-release:
-    needs: build
+    needs: [build, service]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -63,10 +75,14 @@ jobs:
         with:
           name: dist
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: service
+          path: service
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/bin/ainterlinked-*
-            dist/bin/ainterlinked_client-*
+            service/*
             dist/bin/SHA256SUMS
           generate_release_notes: true

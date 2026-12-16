@@ -215,6 +215,11 @@ class Sala:
         cuerpo = json.dumps({"espacio": self.espacio} | {k: v for k, v in campos.items() if v not in (None, "", 0, False)}, ensure_ascii=False).encode()
         return await self.yo._bus._h.pedir(metodo, self.yo._pase, cuerpo, clave)
 
+    async def _sin_secretos(self, campo: str, texto: str) -> None:
+        """Una dirección también la leen los demás, y cortada no sirve."""
+        if await self.yo._limpio(texto) != texto:
+            raise BusError("dato_invalido", campo)
+
     async def entrar(self, *, nombre: str, actividad: str = "") -> dict:
         """Abre tu buzón aquí. Devuelve cuántos tienes sin leer y el cursor
         desde el que seguir los eventos."""
@@ -240,6 +245,7 @@ class Sala:
         BusNoDisponible, repítelo con `clave=e.clave` y no llegará dos veces.
         """
         limpio = self.yo._limpio
+        await self._sin_secretos("a", a)
         r = await self._pide("enviar", clave=clave or uuid.uuid4().hex, a=a, cuerpo=await limpio(cuerpo), asunto=await limpio(asunto), responde_a=responde_a, urgente=urgente)
         return Enviado(r["numero"], tuple(d["puesto"] for d in r.get("entregado", ())), r.get("repetido", False))
 
@@ -269,6 +275,8 @@ class Sala:
         return {t["tema_ajeno"]: t["suscritos"] for t in (await self._pide("temas"))["temas"]}
 
     async def suscribir(self, *temas: str, quitar: tuple[str, ...] = ()) -> list[str]:
+        for tema in temas:
+            await self._sin_secretos("temas", tema)
         return sorted((await self._pide("suscribir", temas=list(temas) or None, quitar=list(quitar) or None))["mios"])
 
     async def preferencias(self, *, difusiones: str) -> None:

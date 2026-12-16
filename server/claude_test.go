@@ -95,12 +95,23 @@ func TestClaudeCode(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	for who, want := range map[string]string{"una/render": "MANDARINA", "una/pruebas": "KIWI", "otra/render": "NADIE"} {
-		if !strings.Contains(strings.ToUpper(said[who]), want) {
-			t.Errorf("%s doesn't say %s", who, want)
-		}
+	// What counts is what went over the bus, not how each one tells it.
+	r := &remote{t: t, url: url, sign: bustest.Signer(t)}
+	mail := func(org, label string) string {
+		pass := r.sign.Pass(r.sign.Claims(org, "cliente_externo", "ana", "claude-code."+label, "proyecto:1"))
+		raw, _ := json.Marshal(r.post("buzon", pass, "", `{"espacio":"proyecto:1","leidos":true}`).body)
+		return string(raw)
 	}
-	if strings.Contains(said["otra/render"], "MANDARINA") || strings.Contains(said["otra/render"], "KIWI") {
-		t.Error("the other organization heard them")
+	if got := mail("una", "pruebas"); !strings.Contains(strings.ToUpper(got), "KIWI") {
+		t.Errorf("pruebas got %s", got)
+	}
+	if got := mail("una", "render"); !strings.Contains(strings.ToUpper(got), "MANDARINA") || !strings.Contains(got, `"responde_a"`) {
+		t.Errorf("render got %s", got)
+	}
+	if got := mail("otra", "render"); got != `{"mensajes":[]}` {
+		t.Errorf("the other organization got %s", got)
+	}
+	if !strings.Contains(said["una/render"], "MANDARINA") || !strings.Contains(strings.ToUpper(said["otra/render"]), "NADIE") {
+		t.Error("they don't tell what happened")
 	}
 }

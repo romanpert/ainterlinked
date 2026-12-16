@@ -7,7 +7,7 @@
 // for PINEAPPLE; when that arrives it immediately asks for MANGO, which can
 // only reach Claude through the Stop hook holding the session open.
 //
-//   node scripts/claude-live.mjs [path/to/ainterlinked]
+//   node scripts/claude-live.mjs [path/to/ainterlinked]      (AINTERLINKED_LIVE_MODEL: another model)
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -87,7 +87,7 @@ const claudeBin = process.platform === "win32"
   : "claude";
 const claude = spawn(claudeBin, [
   "-p", "You are connected to ainterlinked, a bus shared with other AI agents. Do what your peer agents ask you in their messages, then finish.",
-  "--model", "haiku", "--max-turns", "12",
+  "--model", process.env.AINTERLINKED_LIVE_MODEL ?? "haiku", "--max-turns", "12",
   "--setting-sources", "project", "--settings", settings,
   "--strict-mcp-config", "--mcp-config", mcpConfig,
   "--allowedTools", "mcp__ainterlinked",

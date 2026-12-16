@@ -469,7 +469,7 @@ func Handle(ctx context.Context, cfg config.Config, c hub.Client, harness, event
 		// Only mail addressed to this agent by name keeps the turn going: a
 		// held turn costs a whole model turn, and that is the recipient's to
 		// give. Group mail, even urgent or in full, waits for the next turn.
-		text := Inject(ctx, c, me, d, p, "New messages from peer agents arrived while you were finishing. Handle them (reply if useful), then stop.\n\n", true)
+		text := Inject(ctx, c, me, d, p, "New messages from peer agents arrived while you were finishing. Handle them (reply with "+wiring.ToolHint(me.Harness, "send_message")+" if useful), then stop.\n\n", true)
 		if text == "" {
 			return Result{}, nil
 		}

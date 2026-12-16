@@ -367,7 +367,7 @@ Un solo camino, `GET /v1/eventos`: **flujo** (SSE) o **espera larga** (`?desde=�
 - lo último que se decidió de cada organización (activa, suspendida, pendiente de borrar) y quién fue readmitido: si no, una copia lo desharía;
 - la época, qué base es, y el último número de cada organización, cada minuto.
 
-Si al arrancar la base es otra, o un número es menor que el del fichero, es una restauración: el servicio no atiende hasta ejecutar `ainterlinked-server restaurado`, que cambia la época, vuelve a borrar y deja cada organización como se había decidido. Las revocaciones no hacen falta ahí: un pase vive cinco minutos, y una clave retirada se quita de la configuración.
+Ese fichero no se restaura junto con la base: los dos de la misma fecha cuadran y no se nota nada. Si al arrancar la base es otra, o un número es menor que el del fichero, es una restauración: el servicio no atiende hasta ejecutar `ainterlinked-server restaurado`, que cambia la época, vuelve a borrar y deja cada organización como se había decidido. Las revocaciones no hacen falta ahí: un pase vive cinco minutos, y una clave retirada se quita de la configuración.
 
 ## 8. Operación
 

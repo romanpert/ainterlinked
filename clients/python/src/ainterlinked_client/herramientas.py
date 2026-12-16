@@ -107,6 +107,8 @@ def _mal(args: dict, esquema: dict) -> str:
         # bool es un int en Python, y aquí no vale por un número.
         if not isinstance(v, _tipos[campo["type"]]) or isinstance(v, bool) != (campo["type"] == "boolean"):
             return f"{k} tiene que ser {campo['type']}"
+        if isinstance(v, str) and not v.isascii() and any(0xD800 <= ord(c) < 0xE000 for c in v):
+            return f"{k} lleva un carácter a medias"  # no se puede enviar
         if "enum" in campo and v not in campo["enum"]:
             return f"{k} es uno de: {', '.join(campo['enum'])}"
     return ""
@@ -115,9 +117,10 @@ def _mal(args: dict, esquema: dict) -> str:
 class Herramientas:
     """Atiende las herramientas para un actor en un espacio.
 
-    No guarda nada entre llamadas: se puede crear una por petición. Entra sola
-    en el espacio la primera vez, con `nombre`, que es para leer y lo ven los
-    demás.
+    No guarda nada entre llamadas: crea una por petición, con un actor recién
+    comprobado. Entra sola en el espacio, con `nombre`, que es para leer y lo
+    ven los demás; así que a quien se ha sacado de un espacio hay que dejar de
+    ponérselo en el actor.
     """
 
     def __init__(self, sala: Sala, *, nombre: str) -> None:
