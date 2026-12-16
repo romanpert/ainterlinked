@@ -237,7 +237,13 @@ func (b *Bus) erase(ctx context.Context, org string) error {
 	if err != nil {
 		return err
 	}
-	if state == "" { // done already, and its receipt is the one of that day
+	if state == "" {
+		// Done already, and its receipt is the one of that day; or this is a
+		// copy from before it existed, and it mustn't be created again.
+		err := b.db.Background().Write(ctx, scope, func(_ context.Context, tx core.Tx) error { return tombstone(tx, now) })
+		if err != nil {
+			return err
+		}
 		return b.ledger.OrgDone(org)
 	}
 	if err := b.ledger.OrgErased(org, now); err != nil {

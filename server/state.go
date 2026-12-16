@@ -133,7 +133,7 @@ func (s *State) past(all bool) bus.Past {
 	}
 	for org, m := range s.d.Erased.People {
 		for person, e := range m {
-			if all || !e.Done && e.Back == 0 {
+			if all || !e.Done {
 				p.People = append(p.People, bus.PastPerson{Org: org, Person: person, At: e.At, Back: e.Back})
 			}
 		}

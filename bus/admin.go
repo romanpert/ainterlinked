@@ -65,14 +65,15 @@ func (c *adminCall) now() time.Time { return c.b.now() }
 // can't be used again unless nothing was done.
 func (c *adminCall) spend(ctx context.Context, fn func(tx core.Tx) error) error {
 	err := c.b.db.Admin().Write(ctx, core.Scope{Org: c.a.Org, Person: c.a.Person}, func(_ context.Context, tx core.Tx) error {
-		var used, erased int
-		var before int64
-		if err := tx.QueryRow(`SELECT (SELECT count(*) FROM spent WHERE jti=?), (SELECT count(*) FROM erased WHERE person=?),
-			(SELECT coalesce(max(before),-1) FROM revocations WHERE kind='persona' AND value=?)`, c.a.ID, c.a.Person, c.a.Person).Scan(&used, &erased, &before); err != nil {
+		var used int
+		if err := tx.QueryRow(`SELECT count(*) FROM spent WHERE jti=?`, c.a.ID).Scan(&used); err != nil {
 			return err
 		}
-		if used > 0 || erased > 0 || c.a.signedBy(before) {
+		if used > 0 {
 			return refuse(CodeRevoked)
+		}
+		if err := c.a.stillGood(tx); err != nil {
+			return err
 		}
 		if _, err := tx.Exec(`INSERT INTO spent(jti,exp) VALUES(?,?)`, c.a.ID, c.a.Expires.UnixMilli()); err != nil {
 			return err
@@ -409,7 +410,7 @@ func forget(ctx context.Context, c *adminCall) (any, error) {
 	c.b.Wake(c.a.Org)
 	ctx, cancel := context.WithTimeout(ctx, forgetWait)
 	defer cancel()
-	rows, err := c.b.erasePerson(ctx, c.a.Org, person)
+	rows, err := c.b.eraseNoted(ctx, PastPerson{Org: c.a.Org, Person: person})
 	if err != nil {
 		c.b.log.Error("an erasure isn't finished", "org", c.a.Org, "error", err)
 		if _, none := c.b.ledger.(noLedger); none {
@@ -483,6 +484,10 @@ func readmit(ctx context.Context, c *adminCall) (any, error) {
 		return nil, err
 	}
 	err = c.spend(ctx, func(tx core.Tx) error {
+		// What is still being erased would take with it what they write now.
+		if _, pending := c.b.pending(c.a.Org, person); pending {
+			return &Error{Code: CodeBusy, Retry: time.Minute, why: "still being erased"}
+		}
 		res, err := tx.Exec(`DELETE FROM erased WHERE person=?`, person)
 		if err != nil {
 			return err

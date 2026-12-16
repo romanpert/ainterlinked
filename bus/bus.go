@@ -72,6 +72,7 @@ type Bus struct {
 	copies time.Duration
 
 	exporting sync.Mutex
+	erasing   chan struct{} // one person at a time (eraseNoted)
 }
 
 // New returns a bus over a store that has been verified.
@@ -93,7 +94,7 @@ func New(ctx context.Context, db Store, o Options) (*Bus, error) {
 		o.Ledger = noLedger{}
 	}
 	return &Bus{db: db, seen: seen{since: o.Now().UnixMilli()}, now: o.Now, log: o.Log, epoch: epoch, gate: newGate(o.Conns), rates: &rates{now: o.Now},
-		ledger: o.Ledger, copies: o.Copies}, nil
+		ledger: o.Ledger, copies: o.Copies, erasing: make(chan struct{}, 1)}, nil
 }
 
 // call is one request being served, inside its transaction.
@@ -246,18 +247,31 @@ func (b *Bus) serve(ctx context.Context, a Actor, m method, r Request, p params,
 // person, execution or session was revoked, or of a person who was erased.
 func admit(tx core.Querier, a Actor) (Limits, error) {
 	var raw []byte
-	var before int64
-	var erased int
-	err := tx.QueryRow(`SELECT limits,
-		(SELECT coalesce(max(before),-1) FROM revocations WHERE (kind='persona' AND value=?) OR (kind='run' AND value=?) OR (kind='sesion' AND value=?)),
-		(SELECT count(*) FROM erased WHERE person=?) FROM orgs`, a.Person, a.Run, a.sessionHash(), a.Person).Scan(&raw, &before, &erased)
-	if err != nil {
+	if err := tx.QueryRow(`SELECT limits FROM orgs`).Scan(&raw); err != nil {
 		return Limits{}, err
 	}
-	if erased > 0 || a.signedBy(before) {
-		return Limits{}, refuse(CodeRevoked)
+	if err := a.stillGood(tx); err != nil {
+		return Limits{}, err
 	}
 	return parseLimits(raw)
+}
+
+// stillGood refuses a pass whose person was erased, or whose person,
+// execution or session was revoked after it was signed. Every pass goes
+// through here, of administration too.
+func (a Actor) stillGood(tx core.Querier) error {
+	var before int64
+	var erased int
+	err := tx.QueryRow(`SELECT
+		(SELECT coalesce(max(before),-1) FROM revocations WHERE (kind='persona' AND value=?) OR (kind='run' AND value=?) OR (kind='sesion' AND value=?)),
+		(SELECT count(*) FROM erased WHERE person=?)`, a.Person, a.Run, a.sessionHash(), a.Person).Scan(&before, &erased)
+	if err != nil {
+		return err
+	}
+	if erased > 0 || a.signedBy(before) {
+		return refuse(CodeRevoked)
+	}
+	return nil
 }
 
 // signedBy says if a pass may be from before a revocation (-1 = there is

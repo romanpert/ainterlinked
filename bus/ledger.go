@@ -60,12 +60,41 @@ func (b *Bus) finish(ctx context.Context) {
 		b.attempt(org, func() error { return b.erase(ctx, org) })
 	}
 	for _, x := range p.People {
-		b.attempt(x.Org, func() error { return b.eraseAgain(ctx, x) })
+		b.attempt(x.Org, func() error { _, err := b.eraseNoted(ctx, x); return err })
 	}
 }
 
+// pending finds the erasure of a person that isn't done.
+func (b *Bus) pending(org, person string) (PastPerson, bool) {
+	for _, x := range b.ledger.Pending().People {
+		if x.Org == org && x.Person == person {
+			return x, true
+		}
+	}
+	return PastPerson{}, false
+}
+
+// eraseNoted does an erasure that is in the ledger, if nobody else has done
+// it meanwhile: once done the person may have been let in again, and what
+// they write then is theirs to keep. One at a time, so nobody is halfway
+// through when another says it is done.
+func (b *Bus) eraseNoted(ctx context.Context, x PastPerson) (map[string]int64, error) {
+	select {
+	case b.erasing <- struct{}{}:
+		defer func() { <-b.erasing }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if _, none := b.ledger.(noLedger); !none {
+		if _, pending := b.pending(x.Org, x.Person); !pending {
+			return map[string]int64{}, nil
+		}
+	}
+	return b.eraseAgain(ctx, x)
+}
+
 // eraseAgain shuts a person out and erases them.
-func (b *Bus) eraseAgain(ctx context.Context, x PastPerson) error {
+func (b *Bus) eraseAgain(ctx context.Context, x PastPerson) (map[string]int64, error) {
 	err := b.db.Background().Write(ctx, core.Scope{Org: x.Org}, func(_ context.Context, tx core.Tx) error {
 		if s, err := stateOf(tx); err != nil || s == "" {
 			return err
@@ -73,10 +102,9 @@ func (b *Bus) eraseAgain(ctx context.Context, x PastPerson) error {
 		return shutOut(tx, x.Person, b.now())
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	_, err = b.erasePerson(ctx, x.Org, x.Person)
-	return err
+	return b.erasePerson(ctx, x.Org, x.Person)
 }
 
 // Restore takes a database that came out of a copy to where the ledger says
@@ -93,7 +121,7 @@ func (b *Bus) Restore(ctx context.Context, p Past) (stopped []string, err error)
 	for _, x := range p.People {
 		err := error(nil)
 		if x.Back == 0 {
-			err = b.eraseAgain(ctx, x)
+			_, err = b.eraseAgain(ctx, x)
 		} else {
 			err = b.eraseOld(ctx, x)
 		}
@@ -136,7 +164,12 @@ func (b *Bus) eraseOld(ctx context.Context, x PastPerson) error {
 	var old int
 	err := b.db.Background().Write(ctx, core.Scope{Org: x.Org}, func(_ context.Context, tx core.Tx) error {
 		_, err := tx.Exec(`DELETE FROM erased WHERE person=?`, x.Person)
-		return errors.Join(err, tx.QueryRow(`SELECT count(*) FROM posts WHERE person=? AND joined_at<=?`, x.Person, x.At).Scan(&old))
+		// In any table: someone taken out of a space left what they wrote
+		// and no mailbox.
+		return errors.Join(err, tx.QueryRow(`SELECT (SELECT count(*) FROM posts WHERE person=? AND joined_at<=?) + (SELECT count(*) FROM messages WHERE person=? AND created_at<=?)
+			+ (SELECT count(*) FROM handovers WHERE person=? AND created_at<=?) + (SELECT count(*) FROM events WHERE person=? AND ts<=?)
+			+ (SELECT count(*) FROM retries WHERE person=? AND created_at<=?) + (SELECT count(*) FROM audit WHERE person=? AND ts<=?)`,
+			x.Person, x.At, x.Person, x.At, x.Person, x.At, x.Person, x.At, x.Person, x.At, x.Person, x.At).Scan(&old))
 	})
 	if err != nil || old == 0 {
 		return err

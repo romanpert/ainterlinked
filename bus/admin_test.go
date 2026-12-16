@@ -467,6 +467,34 @@ func TestAnErasureIsFinishedOnce(t *testing.T) {
 	same(t, "receipts", column(w, "una", `SELECT count(*)::text FROM admin_log WHERE op='org.borrada'`), "1")
 }
 
+// Let in again, what they write is theirs: an erasure still going on, or
+// repeated late, mustn't take it.
+func TestAnErasureDoesntReachWhoCameBack(t *testing.T) {
+	s := state(t)
+	w := New(t, bus.Options{Ledger: s})
+	fill(w)
+	if _, err := w.Do("una", bus.OpForget, `{"persona":"ana"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PersonErased("una", "ana", w.Clock.Now()); err != nil { // as if it had been cut
+		t.Fatal(err)
+	}
+	_, err := w.Do("una", bus.OpReadmit, `{"persona":"ana"}`)
+	wantCode(t, "while it isn't done", err, bus.CodeBusy)
+	if err := w.Bus.Work(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Do("una", bus.OpReadmit, `{"persona":"ana"}`); err != nil {
+		t.Fatal(err)
+	}
+	w.Clock.Add(time.Minute)
+	w.Who("una", "persona", "ana", "", "asm:1").Enter("Ana").Send("persona:bea", "ya he vuelto")
+	if err := w.Bus.EraseNoted(ctx, bus.PastPerson{Org: "una", Person: "ana"}); err != nil { // one that was waiting its turn
+		t.Fatal(err)
+	}
+	same(t, "what she writes now", len(mentions(everything(t, w, "una"), "ya he vuelto")), 1)
+}
+
 // A copy brings back the past; the state file says what was decided since.
 func TestRestoringBringsBackNeitherTheErasedNorTheDecided(t *testing.T) {
 	w := New(t, bus.Options{})
@@ -479,14 +507,23 @@ func TestRestoringBringsBackNeitherTheErasedNorTheDecided(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Ana was also taken out of a space before: what she wrote there has no
+	// mailbox by which to find it.
+	leo := w.Who("otra", "persona", "leo", "", "asm:1").Enter("Leo")
+	leo.Send("persona:bea", "de leo en otra")
+	if _, err := w.Do("otra", bus.OpEject, `{"persona":"leo","espacio":"asm:1"}`); err != nil {
+		t.Fatal(err)
+	}
 	w.Clock.Add(48 * time.Hour)
 	now, later := w.Clock.Now().UnixMilli(), w.Clock.Now().Add(time.Hour).UnixMilli()
 	w.Who("otra", "persona", "eva", "", "asm:1").Enter("Eva").Send("persona:bea", "eva ya ha vuelto")
 	stopped, err := w.Bus.Restore(ctx, bus.Past{
+		Orgs: []string{"de-despues"}, // created, and erased, after the copy
 		People: []bus.PastPerson{
 			{Org: "una", Person: "ana", At: now},
 			{Org: "otra", Person: "ana", At: now, Back: now + 1},          // the copy is from before erasing her
 			{Org: "otra", Person: "eva", At: now - 60_000, Back: now - 1}, // and this is hers from after it
+			{Org: "otra", Person: "leo", At: now - 60_000, Back: now - 1},
 			{Org: "desconocida", Person: "x", At: now},
 		},
 		States: map[string]bus.PastState{"una": {State: "active"}, "otra": {State: "active"}, "parada": {State: "suspended"},
@@ -508,6 +545,9 @@ func TestRestoringBringsBackNeitherTheErasedNorTheDecided(t *testing.T) {
 		same(t, "bea in "+org, len(mentions(rows, "de bea en")), 1)
 	}
 	same(t, "eva", len(mentions(everything(t, w, "otra"), "eva ya ha vuelto")), 1)
+	same(t, "leo", len(mentions(everything(t, w, "otra"), "de leo en otra")), 0)
+	_, err = w.Do("de-despues", bus.OpCreate, `{}`)
+	wantCode(t, "one the copy never knew", err, bus.CodeExists)
 	_, err = w.Who("una", "agente", "ana", "director", "asm:1").Try("entrar", Args{"nombre": "x"})
 	wantCode(t, "ana, erased", err, bus.CodeRevoked)
 	w.Clock.Add(time.Minute)
@@ -537,15 +577,22 @@ func TestARevokedPersonDoesntAdminister(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := w.Do("una", bus.OpRevoke, `{"tipo":"sesion","valor":"la-del-admin"}`); err != nil {
+		t.Fatal(err)
+	}
+	bySession := pass
+	bySession.Session = "la-del-admin"
+	_, err = w.Bus.Call(ctx, bySession, bus.Request{Method: bus.OpErase, Body: body})
+	wantCode(t, "with a session revoked", err, bus.CodeRevoked)
 	if _, err := w.Do("una", bus.OpRevoke, `{"tipo":"persona","valor":"admin"}`); err != nil {
 		t.Fatal(err)
 	}
 	_, err = w.Bus.Call(ctx, pass, bus.Request{Method: bus.OpErase, Body: body})
 	wantCode(t, "with a pass from before", err, bus.CodeRevoked)
-	same(t, "the attempt", column(w, "una", `SELECT code FROM audit WHERE method='org.borrar'`), "revocado")
+	same(t, "the attempt", column(w, "una", `SELECT code FROM audit WHERE method='org.borrar'`), "revocado,revocado")
 	_, err = w.Who("una", "persona", "eva", "", "asm:1").Try(bus.OpErase, nil)
 	wantCode(t, "with an everyday pass", err, bus.CodeForbidden)
-	same(t, "both attempts", column(w, "una", `SELECT person||':'||code FROM audit WHERE method='org.borrar'`), "admin:revocado,eva:sin_permiso")
+	same(t, "both attempts", column(w, "una", `SELECT person||':'||code FROM audit WHERE method='org.borrar'`), "admin:revocado,admin:revocado,eva:sin_permiso")
 }
 
 // Losing a space and getting it back later doesn't open what happened in

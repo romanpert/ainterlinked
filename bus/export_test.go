@@ -1,5 +1,7 @@
 package bus
 
+import "context"
+
 // InBatchesOf makes erasures go a few rows at a time.
 func InBatchesOf(n int) { eraseBatch = n }
 
@@ -9,3 +11,9 @@ var (
 	Holds     = holds
 	OrgTables = orgTables
 )
+
+// EraseNoted does one erasure of the ledger, as background work does.
+func (b *Bus) EraseNoted(ctx context.Context, x PastPerson) error {
+	_, err := b.eraseNoted(ctx, x)
+	return err
+}
