@@ -3,7 +3,6 @@ package core
 import (
 	"bufio"
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -100,7 +99,7 @@ func (s *Store) archive(ctx context.Context, by *Agent, r ArchiveReq) (ArchiveRe
 		return ArchiveResult{}, errors.New("no archive folder")
 	}
 	files := map[string][]string{} // path → its boards (none with To: r's scope)
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	err := s.tx(ctx, func(tx Tx) error {
 		list, err := closedTasks(tx, r, nil, s.ms())
 		for _, t := range list {
 			p := r.To
@@ -148,7 +147,7 @@ func (s *Store) archive(ctx context.Context, by *Agent, r ArchiveReq) (ArchiveRe
 // none) in one transaction. Its IDs are the tasks it tried, on error too.
 func (s *Store) archiveFile(ctx context.Context, by *Agent, r ArchiveReq, path string, boards []string) (ArchiveFile, error) {
 	f := ArchiveFile{Path: path}
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	err := s.tx(ctx, func(tx Tx) error {
 		now := s.ms()
 		list, err := closedTasks(tx, r, boards, now)
 		if err != nil || len(list) == 0 {
@@ -174,7 +173,7 @@ func (s *Store) archiveFile(ctx context.Context, by *Agent, r ArchiveReq, path s
 }
 
 // closedTasks lists the closed tasks r archives, on boards when given.
-func closedTasks(tx *sql.Tx, r ArchiveReq, boards []string, now int64) ([]Task, error) {
+func closedTasks(tx Tx, r ArchiveReq, boards []string, now int64) ([]Task, error) {
 	q := `SELECT ` + taskCols + ` FROM tasks WHERE status IN ('done','cancelled')`
 	var args []any
 	if len(boards) > 0 {
@@ -210,7 +209,7 @@ func closedTasks(tx *sql.Tx, r ArchiveReq, boards []string, now int64) ([]Task, 
 // task is on a board goes with it: who wants it, queue places for it.
 // Reservations linked to it were let go when it was closed (UpdateTask);
 // others' reservations are theirs and keep their own term.
-func moveToArchive(tx *sql.Tx, ids []int64, now int64) error {
+func moveToArchive(tx Tx, ids []int64, now int64) error {
 	for len(ids) > 0 {
 		n := min(len(ids), 400)
 		chunk := ids[:n]
@@ -367,14 +366,9 @@ func orDash(s string) string {
 	return s
 }
 
-// rowQuerier is a *sql.DB or a *sql.Tx.
-type rowQuerier interface {
-	QueryRow(query string, args ...any) *sql.Row
-}
-
 // noTask says why task id isn't on a board: archived (search still finds
 // it, read-only) or never there.
-func noTask(q rowQuerier, id int64) error {
+func noTask(q Querier, id int64) error {
 	var status string
 	var at int64
 	if q.QueryRow(`SELECT status, archived_at FROM archived_tasks WHERE id=?`, id).Scan(&status, &at) == nil {

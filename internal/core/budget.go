@@ -50,7 +50,7 @@ func isBroadcast(to string, sender Agent) bool {
 // was already full); a broadcast is allowed while that stays within
 // BroadcastBurst refills of now. That is a token bucket of BroadcastBurst
 // tokens refilling one per BroadcastRefill, without a background refill.
-func (l Limits) spendBroadcast(tx *sql.Tx, now int64, sender Agent) error {
+func (l Limits) spendBroadcast(tx Tx, now int64, sender Agent) error {
 	if !l.Broadcasts() {
 		return nil
 	}

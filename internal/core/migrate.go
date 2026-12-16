@@ -182,6 +182,16 @@ var addedColumns = []struct{ table, column, ddl string }{
 	// (stale.go): one notice per untouched stretch, and any update starts
 	// a new one.
 	{"tasks", "stale_noticed", `ALTER TABLE tasks ADD COLUMN stale_noticed INTEGER NOT NULL DEFAULT 0`},
+	// v10: the statements shared with the Postgres backend (rules.go) say
+	// where something happened. Here it is the checkout and informative:
+	// nothing is filtered by it.
+	{"messages", "space", `ALTER TABLE messages ADD COLUMN space TEXT NOT NULL DEFAULT ''`},
+	{"receipts", "space", `ALTER TABLE receipts ADD COLUMN space TEXT NOT NULL DEFAULT ''`},
+	{"subscriptions", "space", `ALTER TABLE subscriptions ADD COLUMN space TEXT NOT NULL DEFAULT ''`},
+	{"handovers", "space", `ALTER TABLE handovers ADD COLUMN space TEXT NOT NULL DEFAULT ''`},
+	{"events", "space", `ALTER TABLE events ADD COLUMN space TEXT NOT NULL DEFAULT ''`},
+	{"events", "to_id", `ALTER TABLE events ADD COLUMN to_id TEXT NOT NULL DEFAULT ''`},
+	{"events", "ref", `ALTER TABLE events ADD COLUMN ref INTEGER NOT NULL DEFAULT 0`},
 }
 
 // migrate brings db to the current schema.

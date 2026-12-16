@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -41,7 +40,7 @@ func (l Limits) lapses(via, state string, since int64) int64 {
 // lapse ends the reservations of agents idle for longer than IdleLapse and
 // tells them once. Reservations granted while idle (from the queue, which
 // caps them at idleGrantTTL) keep their own term.
-func (s *Store) lapse(tx *sql.Tx) error {
+func (s *Store) lapse(tx Tx) error {
 	after := minutes(s.lim().IdleLapseMinutes)
 	if after == 0 {
 		return nil
@@ -89,7 +88,7 @@ func (s *Store) lapse(tx *sql.Tx) error {
 
 // lapseUnused ends explicit reservations that went unused past their
 // UseWindow, the term stated when they were made, and tells the holder once.
-func (s *Store) lapseUnused(tx *sql.Tx) error {
+func (s *Store) lapseUnused(tx Tx) error {
 	now, terms := s.ms(), s.lim()
 	rows, err := tx.Query(`SELECT `+lockColsL+` FROM locks l WHERE l.expires_at>? AND l.reason<>?`, now, autoReason)
 	if err != nil {
@@ -145,11 +144,11 @@ func (s *Store) TouchFile(ctx context.Context, agent, file string) (*Lock, error
 	}
 	shared := s.isShared(me.ProjectPath, rel)
 	var held *Lock
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.tx(ctx, func(tx Tx) error {
 		if err := s.settle(tx); err != nil {
 			return err
 		}
-		live, err := s.liveLocks(ctx, tx, me.ProjectPath)
+		live, err := s.liveLocks(tx, me.ProjectPath)
 		if err != nil {
 			return err
 		}

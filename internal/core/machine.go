@@ -76,7 +76,7 @@ func (s *Store) SampleMachine(ctx context.Context, r MachineSample) (SampleResul
 	if r.EveryMS > maxSampleEvery.Milliseconds() {
 		return out, errors.New("the interval is too long")
 	}
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	err := s.tx(ctx, func(tx Tx) error {
 		now := s.ms()
 		var holder, name string
 		var until int64

@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -43,7 +42,7 @@ func (s *Store) Cede(ctx context.Context, agent, to string, paths []string) (int
 		want[pat] = true
 	}
 	var n int
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.tx(ctx, func(tx Tx) error {
 		now := s.ms()
 		mine, err := cedable(tx, now, me.ID)
 		if err != nil {
@@ -108,7 +107,7 @@ type heldLock struct {
 	expires int64
 }
 
-func cedable(tx *sql.Tx, now int64, agent string) ([]heldLock, error) {
+func cedable(tx Tx, now int64, agent string) ([]heldLock, error) {
 	rows, err := tx.Query(`SELECT id, pattern, expires_at FROM locks WHERE agent_id=? AND expires_at>? ORDER BY id`, agent, now)
 	if err != nil {
 		return nil, err
@@ -125,7 +124,7 @@ func cedable(tx *sql.Tx, now int64, agent string) ([]heldLock, error) {
 	return out, rows.Err()
 }
 
-func waitedFor(tx *sql.Tx, now int64, agent, projectPath string) ([]string, error) {
+func waitedFor(tx Tx, now int64, agent, projectPath string) ([]string, error) {
 	rows, err := tx.Query(`SELECT pattern FROM waiters WHERE agent_id=? AND project_path=? AND expires_at>?`, agent, projectPath, now)
 	if err != nil {
 		return nil, err

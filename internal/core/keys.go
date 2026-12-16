@@ -113,7 +113,7 @@ func hashKey(key string) string {
 
 // issueKey records the hash of agent id's key (inside Register's tx) and
 // returns the key.
-func issueKey(tx *sql.Tx, secret []byte, id string) (string, error) {
+func issueKey(tx Tx, secret []byte, id string) (string, error) {
 	key := agentKey(secret, id)
 	h := hashKey(key)
 	_, err := tx.Exec(`UPDATE agents SET key_hash=? WHERE id=? AND key_hash<>?`, h, id, h)

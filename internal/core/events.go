@@ -11,6 +11,12 @@ type Event struct {
 	Project string `json:"project,omitempty"`
 	Kind    string `json:"kind"`
 	Summary string `json:"summary"`
+
+	// What a service's events carry instead of text: the space, the mailbox
+	// it is for ("" = everyone in the space) and the number of what happened.
+	Space string `json:"-"`
+	To    string `json:"-"`
+	Ref   int64  `json:"-"`
 }
 
 // FeedReq selects feed events.
@@ -58,10 +64,8 @@ func (s *Store) Note(ctx context.Context, agent, kind, summary string) error {
 	if err != nil {
 		return err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
+	return s.tx(ctx, func(tx Tx) error {
+		_, err := tx.Emit(feedLine(s.ms(), &a, kind, summary))
 		return err
-	}
-	event(tx, s.ms(), &a, kind, summary)
-	return tx.Commit()
+	})
 }

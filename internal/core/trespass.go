@@ -57,7 +57,7 @@ func (s *Store) RecordTrespass(ctx context.Context, r TrespassReq) (Task, error)
 	// Whose act it was, decided before the write lock: it may read a file.
 	byUser := r.ByUser && s.userTurn(ctx, me, r.Transcript)
 	var out Task
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.tx(ctx, func(tx Tx) error {
 		now := s.ms()
 		var holderID, holder, reason, project, pattern string
 		err := tx.QueryRow(`SELECT agent_id, agent_name, reason, project_path, pattern FROM locks WHERE id=? AND expires_at>?`, r.LockID, now).

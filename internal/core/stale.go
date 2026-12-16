@@ -146,7 +146,7 @@ func (s *Store) NoticeStaleTasks(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 	total := 0
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	err := s.tx(ctx, func(tx Tx) error {
 		now := s.ms()
 		list, err := staleUnnoticed(tx, s.staleCut(days))
 		if err != nil || len(list) == 0 {
@@ -199,7 +199,7 @@ func (s *Store) NoticeStaleTasks(ctx context.Context) (int, error) {
 
 // staleUnnoticed lists the todo, review and blocked tasks updated at or
 // before cut that have not been noticed since that update, oldest first.
-func staleUnnoticed(tx *sql.Tx, cut int64) ([]Task, error) {
+func staleUnnoticed(tx Tx, cut int64) ([]Task, error) {
 	rows, err := tx.Query(`SELECT `+taskCols+` FROM tasks WHERE status IN `+staleStatuses+`
 		AND updated_at<=? AND stale_noticed<>updated_at ORDER BY updated_at, id`, cut)
 	if err != nil {
@@ -221,7 +221,7 @@ func staleUnnoticed(tx *sql.Tx, cut int64) ([]Task, error) {
 // else the human; a review always the human. An offline creator would
 // never read the notice, the task would count as told, and the unread
 // notice would keep Prune from ever dropping the dead agent's row.
-func staleRecipient(tx *sql.Tx, t Task, human Agent) (Agent, error) {
+func staleRecipient(tx Tx, t Task, human Agent) (Agent, error) {
 	if t.Status == "review" || t.CreatedByID == "" {
 		return human, nil
 	}

@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -352,8 +353,8 @@ func TestAV8DatabaseGetsTheStaleColumnAndKeepsItsTasks(t *testing.T) {
 	}
 	var have string
 	_ = s.db.QueryRow(`SELECT value FROM meta WHERE key='schema'`).Scan(&have)
-	if have != "9" {
-		t.Fatalf("marked v9, got %q", have)
+	if have != fmt.Sprint(schemaVersion) {
+		t.Fatalf("marked v%d, got %q", schemaVersion, have)
 	}
 	if l := listed(t, s, "shop"); l[task.ID].Title != "kept" {
 		t.Fatalf("the task survived: %+v", l)
