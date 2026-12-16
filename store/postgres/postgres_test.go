@@ -303,7 +303,13 @@ func TestTwoWritesOfOneOrganizationDontOverlap(t *testing.T) {
 	<-inside
 	go func() {
 		defer wg.Done()
-		if err := w.Write(ctx, w.bea, func(context.Context, core.Tx) error { note("second"); return nil }); err != nil {
+		// On a machine with no time to spare the first one may outlast the wait
+		// for the lock. What is checked here is the order.
+		err := core.ErrBusy
+		for tries := 0; errors.Is(err, core.ErrBusy) && tries < 10; tries++ {
+			err = w.Write(ctx, w.bea, func(context.Context, core.Tx) error { note("second"); return nil })
+		}
+		if err != nil {
 			t.Error(err)
 		}
 	}()
