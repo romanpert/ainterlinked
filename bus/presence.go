@@ -20,6 +20,9 @@ const OnlineFor = 3 * time.Minute
 type seen struct {
 	mu sync.Mutex
 	m  map[string]map[string]int64 // organization -> execution -> ms
+	// since is when this service started. Nobody could be heard before, so
+	// nobody is taken for gone until OnlineFor after it.
+	since int64
 }
 
 func (s *seen) touch(org, run string, now int64) {
@@ -37,7 +40,7 @@ func (s *seen) touch(org, run string, now int64) {
 func (s *seen) at(org, run string) int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.m[org][run]
+	return max(s.since, s.m[org][run])
 }
 
 // drain takes an organization's signs of life, to be saved.
@@ -47,6 +50,21 @@ func (s *seen) drain(org string) map[string]int64 {
 	out := s.m[org]
 	delete(s.m, org)
 	return out
+}
+
+// restore puts back what couldn't be saved, under anything newer.
+func (s *seen) restore(org string, list map[string]int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.m == nil {
+		s.m = map[string]map[string]int64{}
+	}
+	if s.m[org] == nil {
+		s.m[org] = map[string]int64{}
+	}
+	for run, at := range list {
+		s.m[org][run] = max(at, s.m[org][run])
+	}
 }
 
 func (s *seen) orgs() []string {

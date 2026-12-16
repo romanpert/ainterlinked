@@ -78,11 +78,7 @@ func (b *Bus) saveSeen(ctx context.Context, org string) error {
 		return nil
 	})
 	if err != nil { // put them back: losing them would throw people out
-		for run, at := range list {
-			if at > b.seen.at(org, run) {
-				b.seen.touch(org, run, at)
-			}
-		}
+		b.seen.restore(org, list)
 	}
 	return err
 }

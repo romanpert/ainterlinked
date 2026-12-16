@@ -287,13 +287,15 @@ func eraseOrg(ctx context.Context, c *adminCall) (any, error) {
 	return out, err
 }
 
+// keepOrg calls an erasure off. The organization is left suspended: it may
+// have been so before, and letting it work again is another permission.
 func keepOrg(ctx context.Context, c *adminCall) (any, error) {
 	if err := decode(c.body, &struct{}{}); err != nil {
 		return nil, err
 	}
 	err := c.spend(ctx, func(tx core.Tx) error {
 		// Once the day is over it may be half erased: there is nothing to keep.
-		res, err := tx.Exec(`UPDATE orgs SET state='active', delete_at=0 WHERE state='deleting' AND delete_at>?`, c.now().UnixMilli())
+		res, err := tx.Exec(`UPDATE orgs SET state='suspended', delete_at=0 WHERE state='deleting' AND delete_at>?`, c.now().UnixMilli())
 		if err != nil {
 			return err
 		}
@@ -302,7 +304,7 @@ func keepOrg(ctx context.Context, c *adminCall) (any, error) {
 		}
 		return c.log(tx, nil)
 	})
-	return map[string]any{"estado": "active"}, err
+	return map[string]any{"estado": "suspended"}, err
 }
 
 type revokeIn struct {
@@ -367,16 +369,16 @@ func forget(ctx context.Context, c *adminCall) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if c.b.ledger != nil { // first of all: a restored copy must not bring them back
-		if err := c.b.ledger.PersonErased(c.a.Org, person, c.now()); err != nil {
-			return nil, internal(err)
-		}
-	}
 	// Out first, and kept even if erasing fails: an execution still running
 	// must not write again.
 	err = c.spend(ctx, func(tx core.Tx) error {
 		if err := requireOrg(tx); err != nil {
 			return err
+		}
+		if c.b.ledger != nil { // before anything is gone, and once the pass is known to be good
+			if err := c.b.ledger.PersonErased(c.a.Org, person, c.now()); err != nil {
+				return err
+			}
 		}
 		return shutOut(tx, person, c.now())
 	})
@@ -424,11 +426,13 @@ func readmit(ctx context.Context, c *adminCall) (any, error) {
 		if n, err := res.RowsAffected(); err != nil || n == 0 {
 			return errors.Join(err, refuse(CodeNotFound))
 		}
-		return c.log(tx, nil)
+		if err := c.log(tx, nil); err != nil || c.b.ledger == nil {
+			return err
+		}
+		// Last, and before committing: were it still noted as erased, the
+		// next start would erase what they write from now on.
+		return c.b.ledger.PersonReadmitted(c.a.Org, person)
 	})
-	if err == nil && c.b.ledger != nil {
-		err = c.b.ledger.PersonReadmitted(c.a.Org, person)
-	}
 	return map[string]any{}, err
 }
 
@@ -446,6 +450,12 @@ func (b *Bus) Export(ctx context.Context, a Actor, r Request, w io.Writer) error
 	if err := decode(r.Body, &struct{}{}); err != nil {
 		return err
 	}
+	// One at a time: each holds a connection for minutes, and there are two
+	// for administering and for watching row security.
+	if !b.exporting.TryLock() {
+		return &Error{Code: CodeBusy, Retry: time.Minute, why: "another export is running"}
+	}
+	defer b.exporting.Unlock()
 	if err := c.spend(ctx, func(tx core.Tx) error {
 		if err := requireOrg(tx); err != nil {
 			return err

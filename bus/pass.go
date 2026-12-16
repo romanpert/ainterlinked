@@ -124,9 +124,23 @@ func NewKeyring(audience string, keys []Key, now func() time.Time) (*Keyring, er
 				return nil, fmt.Errorf("key %q of %q can't give out %q", key.ID, key.Issuer, c)
 			}
 		}
+		for _, other := range k.keys {
+			if other.Admin != key.Admin && other.Public.Equal(key.Public) {
+				return nil, fmt.Errorf("key %q of %q is also used for everyday passes or for administration: they must be two keys", key.ID, key.Issuer)
+			}
+			// Limits, revocations, erasures and addresses go by person. Two
+			// issuers could call two people the same.
+			if !other.Admin && !key.Admin && other.Issuer != key.Issuer && overlap(other.Orgs, key.Orgs) {
+				return nil, fmt.Errorf("%q and %q speak for the same organization: only one may say who its people are", other.Issuer, key.Issuer)
+			}
+		}
 		k.keys[id] = key
 	}
 	return k, nil
+}
+
+func overlap(a, b []string) bool {
+	return slices.Contains(a, "*") || slices.Contains(b, "*") || slices.ContainsFunc(a, func(o string) bool { return slices.Contains(b, o) })
 }
 
 // "@" is for the service's own organizations.

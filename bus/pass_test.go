@@ -18,7 +18,7 @@ func keyring(t *testing.T, now func() time.Time) *bus.Keyring {
 	t.Helper()
 	k, err := bus.NewKeyring(bustest.Audience, []bus.Key{
 		{Issuer: "core", ID: "1", Public: bustest.Public(bustest.Key("diaria")), Orgs: []string{"una"}, Caps: []string{bus.CapRead, bus.CapAct}},
-		{Issuer: "lector", ID: "1", Public: bustest.Public(bustest.Key("lector")), Orgs: []string{"*"}, Caps: []string{bus.CapRead}},
+		{Issuer: "lector", ID: "1", Public: bustest.Public(bustest.Key("lector")), Orgs: []string{"tercera", "@canario"}, Caps: []string{bus.CapRead}},
 		{Issuer: "core", ID: "a", Public: bustest.Public(bustest.Key("administracion")), Orgs: []string{"*"}, Caps: []string{bus.OpErase}, Admin: true},
 	}, now)
 	if err != nil {
@@ -84,7 +84,7 @@ func TestPassesThatMustNotWork(t *testing.T) {
 		"without audience":                   sign(bustest.Claims{"aud": nil}),
 		"for an organization not its own":    sign(bustest.Claims{"org": "otra"}),
 		"for the canary":                     bustest.Sign(bustest.Key("lector"), head, with(bustest.Claims{"iss": "lector", "org": "@canario", "caps": []string{"leer"}})),
-		"more than its key may give":         bustest.Sign(bustest.Key("lector"), head, with(bustest.Claims{"iss": "lector"})),
+		"more than its key may give":         bustest.Sign(bustest.Key("lector"), head, with(bustest.Claims{"iss": "lector", "org": "tercera"})),
 		"a permission that doesn't exist":    sign(bustest.Claims{"caps": []string{"leer", "todo"}}),
 		"an administration permission":       sign(bustest.Claims{"caps": []string{bus.OpErase}}),
 		"without permissions":                sign(bustest.Claims{"caps": []string{}}),
@@ -157,6 +157,25 @@ func TestKeysThatMustNotBeAccepted(t *testing.T) {
 		if _, err := bus.NewKeyring("x", []bus.Key{k}, nil); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+	if _, err := bus.NewKeyring("x", []bus.Key{
+		{Issuer: "a", ID: "1", Public: pub, Orgs: []string{"*"}, Caps: []string{"leer"}},
+		{Issuer: "a", ID: "2", Public: pub, Orgs: []string{"*"}, Caps: []string{bus.OpErase}, Admin: true},
+	}, nil); err == nil {
+		t.Error("one key for everyday and for erasing: accepted")
+	}
+	two := func(a, b string) error {
+		_, err := bus.NewKeyring("x", []bus.Key{
+			{Issuer: "a", ID: "1", Public: pub, Orgs: []string{a}, Caps: []string{"leer"}},
+			{Issuer: "b", ID: "1", Public: bustest.Public(bustest.Key("y")), Orgs: []string{b}, Caps: []string{"leer"}},
+		}, nil)
+		return err
+	}
+	if two("una", "una") == nil || two("*", "una") == nil {
+		t.Error("two issuers say who the people of one organization are: accepted")
+	}
+	if err := two("una", "otra"); err != nil {
+		t.Errorf("two issuers, each with its own: %v", err)
 	}
 	if _, err := bus.NewKeyring("", nil, nil); err == nil {
 		t.Error("without audience: accepted")

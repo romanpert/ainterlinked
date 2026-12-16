@@ -15,6 +15,7 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/romanpert/ainterlinked/internal/core"
@@ -66,6 +67,8 @@ type Bus struct {
 	flows  flows
 	ledger Ledger
 	copies time.Duration
+
+	exporting sync.Mutex
 }
 
 // New returns a bus over a store that has been verified.
@@ -83,7 +86,7 @@ func New(ctx context.Context, db Store, o Options) (*Bus, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Bus{db: db, now: o.Now, log: o.Log, epoch: epoch, gate: newGate(o.Conns), rates: &rates{now: o.Now},
+	return &Bus{db: db, seen: seen{since: o.Now().UnixMilli()}, now: o.Now, log: o.Log, epoch: epoch, gate: newGate(o.Conns), rates: &rates{now: o.Now},
 		ledger: o.Ledger, copies: o.Copies}, nil
 }
 
@@ -238,9 +241,10 @@ func admit(tx core.Querier, a Actor) (Limits, error) {
 	if err != nil {
 		return Limits{}, err
 	}
-	// A pass is dated to the second: one signed in the same second as the
-	// revocation counts as earlier.
-	if erased > 0 || a.IssuedAt.UnixMilli() <= before {
+	// The signer's clock may be ahead by what Verify allows: a pass dated
+	// just after the revocation may be from before it. A new one is good
+	// once those seconds are over.
+	if erased > 0 || before >= 0 && a.IssuedAt.UnixMilli() <= before+clockSkew.Milliseconds() {
 		return Limits{}, refuse(CodeRevoked)
 	}
 	return parseLimits(raw)
@@ -334,6 +338,11 @@ func (b *Bus) denied(ctx context.Context, a Actor, method, space string, why err
 	}
 	defer leave()
 	err = b.db.Write(ctx, core.Scope{Org: a.Org, Run: a.Run, Person: a.Person}, func(_ context.Context, tx core.Tx) error {
+		// Someone erased who still knocks mustn't get their name back here.
+		var erased int
+		if err := tx.QueryRow(`SELECT count(*) FROM erased WHERE person=?`, a.Person).Scan(&erased); err != nil || erased > 0 {
+			return err
+		}
 		return audit(tx, b.now().UnixMilli(), a, method, space, 0, code)
 	})
 	if err != nil && !errors.Is(err, core.ErrSuspended) && !errors.Is(err, core.ErrNoOrg) {

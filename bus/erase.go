@@ -84,31 +84,71 @@ func erasePerson(tx core.Tx, person string) (map[string]int64, error) {
 			return nil, err
 		}
 	}
-	for _, id := range ids {
-		if err := do("addresses", `UPDATE messages SET target=replace(target,?,'borrada') WHERE strpos(target,?)>0`, id, id); err != nil {
-			return nil, err
+	// Where someone else wrote to them. Whole addresses only: "ana" is also
+	// inside "mariana" and "agente:analista".
+	list, err := targets(tx)
+	if err != nil {
+		return nil, err
+	}
+	for _, target := range list {
+		if without := forgetAddress(target, ids); without != target {
+			if err := do("addresses", `UPDATE messages SET target=? WHERE target=?`, without, target); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return rows, nil
 }
 
-// addresses are the texts by which others wrote to a person: their own
+// addresses are the names by which others wrote to a person: their own
 // identifier, their mailboxes and their executions.
-func addresses(tx core.Tx, person string) ([]string, error) {
-	rows, err := tx.Query(`SELECT id FROM posts WHERE person=? UNION SELECT run_id FROM presence WHERE person=?`, person, person)
+func addresses(tx core.Tx, person string) (map[string]bool, error) {
+	list, err := column(tx, `SELECT id FROM posts WHERE person=? UNION SELECT run_id FROM presence WHERE person=?`, person, person)
+	out := map[string]bool{person: true}
+	for _, id := range list {
+		out[id] = true
+	}
+	return out, err
+}
+
+func targets(tx core.Tx) ([]string, error) {
+	return column(tx, `SELECT DISTINCT target FROM messages WHERE target<>'*'`)
+}
+
+func column(tx core.Tx, query string, args ...any) ([]string, error) {
+	rows, err := tx.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := []string{person}
+	var out []string
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var v string
+		if err := rows.Scan(&v); err != nil {
 			return nil, err
 		}
-		out = append(out, id)
+		out = append(out, v)
 	}
 	return out, rows.Err()
+}
+
+// forgetAddress takes the erased names out of a message's address (see
+// recipients for what one looks like).
+func forgetAddress(target string, names map[string]bool) string {
+	parts := strings.Split(target, ",")
+	changed := false
+	for i, part := range parts {
+		kind, value, _ := strings.Cut(strings.TrimSpace(part), ":")
+		if slug, person, other := strings.Cut(value, "@"); kind == "agente" && other && names[person] {
+			parts[i], changed = kind+":"+slug+"@borrada", true
+		} else if kind != "agente" && names[value] {
+			parts[i], changed = kind+":borrada", true
+		}
+	}
+	if !changed {
+		return target
+	}
+	return strings.Join(parts, ",")
 }
 
 // orgTables are emptied in this order when an organization is erased: what

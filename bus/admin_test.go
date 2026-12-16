@@ -164,6 +164,11 @@ func TestErasingAnOrganizationLeavesNothingOfItAndAllOfTheOther(t *testing.T) {
 	if _, err := w.Do("una", bus.OpKeep, `{}`); err != nil {
 		t.Fatalf("there is a day to think it over: %v", err)
 	}
+	_, err = ana.Try("buzon", nil)
+	wantCode(t, "kept, and still stopped", err, bus.CodeSuspended)
+	if _, err := w.Do("una", bus.OpResume, `{}`); err != nil {
+		t.Fatal(err)
+	}
 	ana.Call("buzon", nil)
 
 	if _, err := w.Do("una", bus.OpErase, `{}`); err != nil {
@@ -208,6 +213,11 @@ func TestErasingAPersonTakesWhatWasTheirsAndTheirName(t *testing.T) {
 	fill(w)
 	before := everything(t, w, "otra")
 	ana := w.Who("una", "agente", "ana", "director", "asm:1")
+	w.Who("una", "persona", "mariana", "", "asm:1").Enter("Mariana")
+	w.Who("una", "agente", "bea", "analista", "asm:1").Enter("Analista")
+	bea := w.Who("una", "persona", "bea", "", "asm:1")
+	bea.Send("persona:mariana", "a otra que se parece")
+	bea.Send("agente:analista, agente:director@ana", "a dos")
 	running := ana.Actor() // an execution of hers, halfway
 	if _, err := w.Do("una", bus.OpForget, `{"persona":"ana"}`); err != nil {
 		t.Fatal(err)
@@ -223,6 +233,8 @@ func TestErasingAPersonTakesWhatWasTheirsAndTheirName(t *testing.T) {
 			t.Errorf("%q is still in %v", trace, got)
 		}
 	}
+	same(t, "addresses that only look like hers", len(mentions(rows, `"target": "persona:mariana"`)), 1)
+	same(t, "one of two", len(mentions(rows, `"target": "agente:analista,agente:director@borrada"`)), 1)
 	// Bea's own words stay hers.
 	same(t, "bea's messages", len(mentions(rows, `"person": "bea"`)) > 0 && len(mentions(rows, "de bea en una")) == 1, true)
 	same(t, "the other organization", fmt.Sprint(everything(t, w, "otra")), fmt.Sprint(before))
@@ -232,6 +244,9 @@ func TestErasingAPersonTakesWhatWasTheirsAndTheirName(t *testing.T) {
 	w.Clock.Add(time.Minute)
 	_, err = ana.Try("entrar", Args{"nombre": "Director"})
 	wantCode(t, "with a new pass", err, bus.CodeRevoked)
+	if got := column(w, "una", `SELECT person FROM audit WHERE person='ana'`); got != "" {
+		t.Errorf("by knocking she wrote her name again: %q", got)
+	}
 	if _, err := w.Do("una", bus.OpReadmit, `{"persona":"ana"}`); err != nil {
 		t.Fatal(err)
 	}

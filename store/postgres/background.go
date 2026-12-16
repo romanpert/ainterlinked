@@ -2,6 +2,9 @@ package postgres
 
 import (
 	"context"
+	"database/sql"
+	"errors"
+	"fmt"
 	"time"
 )
 
@@ -48,4 +51,23 @@ func (d *DB) Sequences(ctx context.Context) (map[string]int64, error) {
 func (d *DB) Identity(ctx context.Context) (base, epoch string, err error) {
 	err = d.app.QueryRowContext(ctx, `SELECT base, epoch FROM bus.service`).Scan(&base, &epoch)
 	return
+}
+
+// NewEpoch starts a new epoch, as the owner: cursors from before stop
+// working and say so. For a database that came out of a copy.
+func NewEpoch(ctx context.Context, ownerDSN string) (string, error) {
+	db, err := sql.Open("pgx", ownerDSN)
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	epoch := NewToken()
+	res, err := db.ExecContext(ctx, `UPDATE bus.service SET epoch = $1`, epoch)
+	if err != nil {
+		return "", err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return "", errors.Join(err, fmt.Errorf("%d rows of bus.service, want 1", n))
+	}
+	return epoch, nil
 }

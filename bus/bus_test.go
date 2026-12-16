@@ -244,7 +244,15 @@ func TestRevokingCutsWhatWasSignedBefore(t *testing.T) {
 			}
 			bea.Call("buzon", nil)
 			twin.Call("buzon", nil) // same names, another organization
-			w.Clock.Add(2 * time.Second)
+			ahead := ana.Claims()
+			ahead["iat"], ahead["exp"] = w.Clock.Now().Add(3*time.Second).Unix(), w.Clock.Now().Add(time.Minute).Unix()
+			late, err := w.Ring.Verify(w.Pass(ahead))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = w.Bus.Call(ctx, late, bus.Request{Method: "buzon", Body: []byte(`{"espacio":"asm:1"}`)})
+			wantCode(t, "signed before by a clock that is ahead", err, bus.CodeRevoked)
+			w.Clock.Add(7 * time.Second)
 			ana.Call("buzon", nil) // signed afterwards, by a host that knows
 		})
 	}
